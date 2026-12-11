@@ -1,0 +1,377 @@
+//! The window: a short-lived process that draws what the background service reports and sends it clicks.
+//! Closing it ends the process, so the graphics stack holds no memory while nobody is looking.
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::devices::Status;
+use crate::ipc::{self, Device, Request, Snapshot, View};
+use crate::texts::{self, Lang, t};
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x1c, 0x96, 0x9b);
+
+/// Fire and forget: the next snapshot shows the effect.
+fn send(request: Request) {
+    std::thread::spawn(move || {
+        if let Err(e) = ipc::call(request) {
+            tracing::warn!("service did not take the request: {e:#}");
+        }
+    });
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let snap: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
+    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    std::thread::Builder::new().name("poll".into()).spawn({
+        let snap = snap.clone();
+        let ctx_slot = ctx_slot.clone();
+        move || {
+            let mut misses = 0;
+            loop {
+                match ipc::call(Request::State)
+                    .and_then(|v| Ok(serde_json::from_value::<Snapshot>(v)?))
+                {
+                    Ok(s) => {
+                        misses = 0;
+                        *snap.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                        if let Some(ctx) =
+                            ctx_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            ctx.request_repaint();
+                        }
+                    }
+                    // The service restarted or quit: this window belongs to it, so it goes too.
+                    Err(_) => {
+                        misses += 1;
+                        if misses >= 3 {
+                            std::process::exit(0);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        }
+    })?;
+
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RoomsClient")
+            .with_inner_size([440.0, 640.0])
+            .with_resizable(false)
+            .with_icon(egui::IconData {
+                rgba: img.into_raw(),
+                width: w,
+                height: h,
+            }),
+        ..Default::default()
+    };
+    let lang = texts::lang();
+    eframe::run_native(
+        "RoomsClient",
+        options,
+        Box::new(move |cc| {
+            *ctx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cc.egui_ctx.clone());
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            Ok(Box::new(Window {
+                snap,
+                lang,
+                confirm: false,
+                forgetting: None,
+                focus: None,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("window failed: {e}"))
+}
+
+struct Window {
+    snap: Arc<Mutex<Option<Snapshot>>>,
+    lang: Lang,
+    confirm: bool,
+    forgetting: Option<String>,
+    focus: Option<u64>,
+}
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let snap = self.snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(s) = &snap {
+            // Asked for again from the tray or a second launch while open: come forward.
+            if self.focus.is_some_and(|f| f != s.focus) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.focus = Some(s.focus);
+        }
+
+        let l = self.lang;
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.heading(egui::RichText::new(t(l, "title")).strong());
+            });
+            ui.add_space(12.0);
+            let view = snap.as_ref().map(|s| s.view.clone()).unwrap_or_default();
+            match view {
+                View::Starting | View::SigningOut => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.spinner();
+                        ui.label(t(l, "starting"));
+                    });
+                }
+                View::NoServer { error } => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.spinner();
+                        ui.label(t(l, "no_server")).on_hover_text(error);
+                    });
+                }
+                View::Qr { qr, code } => {
+                    ui.vertical_centered(|ui| {
+                        qr_image(ui, &qr, 260.0);
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(format!("{}: {}", t(l, "code"), code))
+                                .monospace()
+                                .size(18.0),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(t(l, "scan_qr"));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(t(l, "joins")).weak());
+                    });
+                }
+                View::Paired { property, computer } => {
+                    if let Some(s) = &snap {
+                        self.paired(ui, s, &property, &computer);
+                    }
+                }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                // Only where a tray icon exists; elsewhere a second launch reopens the window.
+                if cfg!(any(windows, target_os = "macos")) {
+                    ui.label(egui::RichText::new(t(l, "hidden")).weak().small());
+                }
+                ui.label(
+                    egui::RichText::new(format!("RoomsClient {}", env!("CARGO_PKG_VERSION")))
+                        .weak()
+                        .small(),
+                );
+            });
+        });
+    }
+}
+
+fn qr_image(ui: &mut egui::Ui, payload: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
+        return;
+    };
+    let n = code.width();
+    let quiet = 2;
+    let cells = n + quiet * 2;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 8.0, egui::Color32::WHITE);
+    let cell = size / cells as f32;
+    for (i, c) in code.to_colors().iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let x = (i % n + quiet) as f32 * cell;
+            let y = (i / n + quiet) as f32 * cell;
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    rect.min + egui::vec2(x, y),
+                    egui::vec2(cell + 0.5, cell + 0.5),
+                ),
+                0.0,
+                egui::Color32::BLACK,
+            );
+        }
+    }
+}
+
+impl Window {
+    fn paired(&mut self, ui: &mut egui::Ui, snap: &Snapshot, property: &str, computer: &str) {
+        let l = self.lang;
+        if snap.server == "revoked" {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(
+                    egui::RichText::new(t(l, "revoked"))
+                        .color(egui::Color32::from_rgb(0xb4, 0x3c, 0x2a)),
+                );
+                ui.add_space(12.0);
+                if ui.button(t(l, "pair_again")).clicked() {
+                    send(Request::Reset);
+                }
+            });
+            return;
+        }
+
+        let (dot, text) = match snap.server.as_str() {
+            "online" => (egui::Color32::from_rgb(0x2e, 0x9e, 0x4f), t(l, "online")),
+            "connecting" => (
+                egui::Color32::from_rgb(0xc8, 0x8a, 0x12),
+                t(l, "connecting"),
+            ),
+            _ => (egui::Color32::from_rgb(0xc4, 0x3d, 0x2e), t(l, "offline")),
+        };
+        egui::Grid::new("status")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(t(l, "property")).weak());
+                ui.label(egui::RichText::new(property).strong().size(16.0));
+                ui.end_row();
+                ui.label(egui::RichText::new(t(l, "server")).weak());
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, dot);
+                    ui.label(text);
+                });
+                ui.end_row();
+                if snap.queue > 0 {
+                    ui.label(egui::RichText::new(t(l, "queue")).weak());
+                    ui.label(snap.queue.to_string());
+                    ui.end_row();
+                }
+                ui.label(egui::RichText::new(t(l, "device")).weak());
+                ui.label(computer);
+                ui.end_row();
+            });
+        ui.add_space(16.0);
+        self.devices(ui, &snap.devices);
+        ui.add_space(16.0);
+        if self.confirm {
+            ui.label(t(l, "sign_out_ask"));
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(t(l, "yes")).color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(0xc4, 0x3d, 0x2e)),
+                    )
+                    .clicked()
+                {
+                    self.confirm = false;
+                    send(Request::SignOut);
+                }
+                if ui.button(t(l, "cancel")).clicked() {
+                    self.confirm = false;
+                }
+            });
+        } else if ui
+            .add(egui::Button::new(t(l, "sign_out")).stroke(egui::Stroke::new(1.0, ACCENT)))
+            .clicked()
+        {
+            self.confirm = true;
+        }
+    }
+}
+
+impl Window {
+    fn devices(&mut self, ui: &mut egui::Ui, list: &[Device]) {
+        let l = self.lang;
+        ui.label(egui::RichText::new(t(l, "devices")).strong());
+        ui.add_space(4.0);
+        if list.is_empty() {
+            ui.label(egui::RichText::new(t(l, "no_devices")).weak());
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for d in list {
+                    let d = d.clone();
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let (dot, text) = match (d.paired, d.status) {
+                            (_, Status::NeedsDriver) => (
+                                egui::Color32::from_rgb(0xc8, 0x8a, 0x12),
+                                t(l, "st_needs_driver"),
+                            ),
+                            (false, _) => (egui::Color32::GRAY, t(l, "st_found")),
+                            (true, Status::Connected) => (
+                                egui::Color32::from_rgb(0x2e, 0x9e, 0x4f),
+                                t(l, "st_connected"),
+                            ),
+                            (true, Status::Disconnected) => {
+                                (egui::Color32::GRAY, t(l, "st_disconnected"))
+                            }
+                            (true, Status::Error) => {
+                                (egui::Color32::from_rgb(0xc4, 0x3d, 0x2e), t(l, "st_error"))
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 5.0, dot);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&d.name).strong());
+                                let kind = t(l, &format!("kind_{}", d.kind));
+                                let status = ui.label(
+                                    egui::RichText::new(format!("{kind} · {text}"))
+                                        .weak()
+                                        .small(),
+                                );
+                                if let Some(e) = &d.error {
+                                    status.on_hover_text(e);
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !d.paired {
+                                        if d.status != Status::NeedsDriver
+                                            && ui.button(t(l, "pair_device")).clicked()
+                                        {
+                                            send(Request::PairDevice {
+                                                model: d.model.clone(),
+                                                key: d.key.clone(),
+                                            });
+                                        }
+                                    } else if self.forgetting.as_deref() == Some(d.uid.as_str()) {
+                                        if ui.button(t(l, "cancel")).clicked() {
+                                            self.forgetting = None;
+                                        }
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(t(l, "forget")).color(
+                                                    egui::Color32::from_rgb(0xc4, 0x3d, 0x2e),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            send(Request::Forget { uid: d.uid.clone() });
+                                            self.forgetting = None;
+                                        }
+                                    } else if ui.small_button(t(l, "forget")).clicked() {
+                                        self.forgetting = Some(d.uid.clone());
+                                    }
+                                },
+                            );
+                        });
+                        if self.forgetting.as_deref() == Some(d.uid.as_str()) {
+                            ui.label(egui::RichText::new(t(l, "forget_ask")).small());
+                        }
+                        if d.status == Status::NeedsDriver {
+                            match &d.download {
+                                Some(url) => {
+                                    ui.hyperlink_to(t(l, "download_driver"), url);
+                                }
+                                None => {
+                                    ui.label(egui::RichText::new(t(l, "no_driver_link")).small());
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+    }
+}

@@ -1,10 +1,19 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod agent;
 mod api;
 mod capture;
 mod config;
+mod desktop;
+mod devices;
 mod imaging;
+mod ipc;
+mod link;
 mod queue;
+mod service;
+mod texts;
 mod updater;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,12 +37,16 @@ struct Cli {
     /// Replay frames from a folder instead of the real scanner.
     #[arg(long, global = true)]
     fake_camera: Option<PathBuf>,
+    /// Without a command the window opens: QR pairing, status, tray icon.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// The window, started by the background service; not for people to type.
+    #[command(hide = true)]
+    Window,
     /// Run in the background: heartbeat, command stream, scan uploads, self-update.
     Run,
     /// Pair this computer with the hotel using the code from the cabinet.
@@ -71,8 +84,25 @@ enum Command {
 }
 
 fn main() {
+    let windowed = std::env::args_os().len() <= 1
+        || std::env::args().nth(1).as_deref() == Some("window")
+        || std::env::args()
+            .skip(1)
+            .all(|a| a.starts_with("--fake-camera") || a.starts_with("--config"));
+    if !windowed {
+        desktop::attach_console();
+    }
     let cli = Cli::parse();
-    let _guard = init_logging();
+    let desktop = matches!(cli.command, None | Some(Command::Window));
+    if desktop && let Err(e) = desktop::enter_home() {
+        eprintln!("error: cannot use {}: {e}", desktop::home().display());
+    }
+    let log = if matches!(cli.command, Some(Command::Window)) {
+        "RoomsClient-window.log"
+    } else {
+        "RoomsClient.log"
+    };
+    let _guard = init_logging(log);
     if let Err(e) = run(cli) {
         tracing::error!("{e:#}");
         eprintln!("error: {e:#}");
@@ -80,9 +110,9 @@ fn main() {
     }
 }
 
-fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
+fn init_logging(name: &str) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::prelude::*;
-    let file = tracing_appender::rolling::daily("logs", "RoomsClient.log");
+    let file = tracing_appender::rolling::daily("logs", name);
     let (writer, guard) = tracing_appender::non_blocking(file);
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -107,11 +137,21 @@ fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     let cfg = Config::load(&cli.config)?;
-    let uses_camera = !matches!(cli.command, Command::Update | Command::Pair { .. });
+    let Some(command) = cli.command else {
+        if cli.fake_camera.is_none() {
+            capture::init();
+        }
+        return service::run(cfg, cli.fake_camera);
+    };
+    let uses_camera = !matches!(
+        command,
+        Command::Update | Command::Pair { .. } | Command::Window
+    );
     if uses_camera && cli.fake_camera.is_none() {
         capture::init();
     }
-    match cli.command {
+    match command {
+        Command::Window => window::run(),
         Command::Run => run_agent(cfg, cli.fake_camera),
         Command::Pair { code } => pair(&cfg, &code),
         Command::Update => {
@@ -336,6 +376,16 @@ fn run_agent(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
         );
     };
     tracing::info!(agent_id = state.agent_id, server = %cfg.server.url, "agent identity loaded");
+    devices::start(devices_file(&cfg), fake_camera.is_some());
     let api = api::Api::new(&cfg.server.url, &state.token);
     agent::run(cfg, api, fake_camera)
+}
+
+/// Paired devices live next to the agent's identity.
+fn devices_file(cfg: &Config) -> PathBuf {
+    cfg.server
+        .state_file
+        .parent()
+        .map(|p| p.join("devices.json"))
+        .unwrap_or_else(|| PathBuf::from("devices.json"))
 }
