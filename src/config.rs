@@ -8,6 +8,24 @@ pub struct Config {
     pub device_id: String,
     pub camera: CameraConfig,
     pub output: OutputConfig,
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Self-update from GitHub releases while `run` is active.
+    pub enabled: bool,
+    pub interval_hours: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: 6,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +74,7 @@ impl Default for Config {
             device_id: "reception-1".into(),
             camera: CameraConfig::default(),
             output: OutputConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -108,6 +127,9 @@ impl Config {
             anyhow::bail!("camera.average_frames must be at least 1");
         }
         parse_resolution(&self.camera.resolution)?;
+        if self.update.interval_hours == 0 {
+            anyhow::bail!("update.interval_hours must be at least 1");
+        }
         Ok(())
     }
 }

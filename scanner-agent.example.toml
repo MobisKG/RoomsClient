@@ -16,3 +16,7 @@ manual_exposure = false
 format = "jpeg"           # or "png"
 jpeg_quality = 92
 local_dir = "./scans"
+
+[update]
+enabled = true            # self-update from GitHub releases while `run` is active
+interval_hours = 6

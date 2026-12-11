@@ -1,6 +1,7 @@
 mod capture;
 mod config;
 mod imaging;
+mod updater;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,6 +31,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run in the background (auto-updates itself from GitHub releases).
+    Run,
+    /// Check GitHub for a newer release and install it now.
+    Update,
     /// List cameras with their formats and controls.
     Devices,
     /// Full diagnostic report to send to the developer.
@@ -94,10 +99,19 @@ fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     let cfg = Config::load(&cli.config)?;
-    if cli.fake_camera.is_none() {
+    let uses_camera = !matches!(cli.command, Command::Run | Command::Update);
+    if uses_camera && cli.fake_camera.is_none() {
         capture::init();
     }
     match cli.command {
+        Command::Run => run_agent(&cfg),
+        Command::Update => {
+            match updater::install_latest()? {
+                Some(v) => println!("updated to {v}"),
+                None => println!("already up to date ({})", env!("CARGO_PKG_VERSION")),
+            }
+            Ok(())
+        }
         Command::Devices => devices(),
         Command::Diagnose { out } => diagnose(&cfg, cli.fake_camera.as_deref(), &out),
         Command::Scan { out } => scan(&cfg, cli.fake_camera.as_deref(), out),
@@ -289,4 +303,17 @@ fn record(
     std::fs::write(dir.join("frames.csv"), log)?;
     println!("recorded {n} frames");
     Ok(())
+}
+
+fn run_agent(cfg: &Config) -> anyhow::Result<()> {
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "scanner-agent started");
+    if cfg.update.enabled {
+        updater::spawn(std::time::Duration::from_secs(
+            cfg.update.interval_hours * 3600,
+        ));
+    }
+    // Lid detector and HTTP API plug in here in the next stages.
+    loop {
+        std::thread::park();
+    }
 }
