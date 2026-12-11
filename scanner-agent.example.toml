@@ -1,0 +1,18 @@
+device_id = "reception-1"
+
+[camera]
+match_name = "USB 2.0 Scanner"
+vid = "07b3"
+pid = "1505"
+resolution = "max"        # or "2048x1536"
+warmup_frames = 10
+average_frames = 3
+manual_exposure = false
+# exposure = -6
+# gain = 0
+# white_balance = 4600
+
+[output]
+format = "jpeg"           # or "png"
+jpeg_quality = 92
+local_dir = "./scans"

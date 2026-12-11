@@ -1,0 +1,7 @@
+/target
+/logs
+/scans
+/recording
+/queue
+scanner-agent.toml
+*.jpg

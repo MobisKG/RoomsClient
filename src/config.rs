@@ -1,0 +1,146 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub device_id: String,
+    pub camera: CameraConfig,
+    pub output: OutputConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraConfig {
+    pub match_name: String,
+    pub vid: String,
+    pub pid: String,
+    /// "max" or "WIDTHxHEIGHT".
+    pub resolution: String,
+    pub warmup_frames: u32,
+    pub average_frames: u32,
+    pub manual_exposure: bool,
+    pub exposure: Option<i64>,
+    pub gain: Option<i64>,
+    pub white_balance: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub format: ImageFormat,
+    pub jpeg_quality: u8,
+    pub local_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    Jpeg,
+    Png,
+}
+
+impl ImageFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Png => "png",
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device_id: "reception-1".into(),
+            camera: CameraConfig::default(),
+            output: OutputConfig::default(),
+        }
+    }
+}
+
+impl Default for CameraConfig {
+    fn default() -> Self {
+        Self {
+            match_name: "USB 2.0 Scanner".into(),
+            vid: "07b3".into(),
+            pid: "1505".into(),
+            resolution: "max".into(),
+            warmup_frames: 10,
+            average_frames: 3,
+            manual_exposure: false,
+            exposure: None,
+            gain: None,
+            white_balance: None,
+        }
+    }
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            format: ImageFormat::Jpeg,
+            jpeg_quality: 92,
+            local_dir: PathBuf::from("./scans"),
+        }
+    }
+}
+
+impl Config {
+    /// Missing file means defaults, so the agent runs out of the box.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Config = toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("invalid config {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=100).contains(&self.output.jpeg_quality) {
+            anyhow::bail!("output.jpeg_quality must be 1..=100");
+        }
+        if self.camera.average_frames == 0 {
+            anyhow::bail!("camera.average_frames must be at least 1");
+        }
+        parse_resolution(&self.camera.resolution)?;
+        Ok(())
+    }
+}
+
+/// None means "max".
+pub fn parse_resolution(s: &str) -> anyhow::Result<Option<(u32, u32)>> {
+    if s.eq_ignore_ascii_case("max") {
+        return Ok(None);
+    }
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| anyhow::anyhow!("resolution must be \"max\" or WIDTHxHEIGHT, got {s:?}"))?;
+    Ok(Some((w.trim().parse()?, h.trim().parse()?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_resolution() {
+        assert_eq!(parse_resolution("max").ok(), Some(None));
+        assert_eq!(parse_resolution("2592x1944").ok(), Some(Some((2592, 1944))));
+        assert!(parse_resolution("abc").is_err());
+    }
+
+    #[test]
+    fn partial_config_fills_defaults() {
+        let cfg: Config =
+            toml::from_str("device_id = \"x\"\n[camera]\nwarmup_frames = 3\n").unwrap_or_default();
+        assert_eq!(cfg.device_id, "x");
+        assert_eq!(cfg.camera.warmup_frames, 3);
+        assert_eq!(cfg.camera.vid, "07b3");
+        assert_eq!(cfg.output.jpeg_quality, 92);
+    }
+}
