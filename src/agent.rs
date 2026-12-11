@@ -298,7 +298,15 @@ impl Agent {
                         true,
                         serde_json::json!({ "scan_id": scan_id, "device": device.uid }),
                     ),
-                    Err(e) => self.report(cmd, false, serde_json::json!({ "error": e })),
+                    Err(e) => {
+                        let body = match crate::capture::busy(&e) {
+                            Some(holder) => {
+                                serde_json::json!({ "error": e, "code": "camera_busy", "busy_with": holder })
+                            }
+                            None => serde_json::json!({ "error": e }),
+                        };
+                        self.report(cmd, false, body)
+                    }
                 }
             }
             "status" => self.report(cmd, true, self.status()),
