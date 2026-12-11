@@ -21,6 +21,8 @@ fn send(request: Request) {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    software_rendering();
     let snap: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     std::thread::Builder::new().name("poll".into()).spawn({
@@ -42,7 +44,8 @@ pub fn run() -> anyhow::Result<()> {
                         }
                     }
                     // The service restarted or quit: this window belongs to it, so it goes too.
-                    Err(_) => {
+                    Err(e) => {
+                        tracing::debug!("window: service unreachable: {e:#}");
                         misses += 1;
                         if misses >= 3 {
                             std::process::exit(0);
@@ -57,6 +60,11 @@ pub fn run() -> anyhow::Result<()> {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png"))?.to_rgba8();
     let (w, h) = img.dimensions();
     let options = eframe::NativeOptions {
+        renderer: if cfg!(windows) {
+            eframe::Renderer::Wgpu
+        } else {
+            eframe::Renderer::Glow
+        },
         viewport: egui::ViewportBuilder::default()
             .with_title("RoomsClient")
             .with_inner_size([440.0, 640.0])
@@ -85,6 +93,20 @@ pub fn run() -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("window failed: {e}"))
+}
+
+/// A desk PC often has its GPU without a monitor and is watched over remote desktop: frames the GPU
+/// draws never reach that screen and the window stays white. Windows' own software renderer always does,
+/// and this small window costs it next to nothing. Set WGPU_ADAPTER_NAME to pick another adapter.
+#[cfg(windows)]
+fn software_rendering() {
+    if std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
+        // SAFETY: before this process starts its own threads; the log writer thread never reads the environment.
+        unsafe {
+            std::env::set_var("WGPU_BACKEND", "dx12");
+            std::env::set_var("WGPU_ADAPTER_NAME", "Microsoft Basic Render Driver");
+        }
+    }
 }
 
 struct Window {
