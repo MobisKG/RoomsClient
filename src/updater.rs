@@ -26,7 +26,12 @@ pub fn install_latest() -> anyhow::Result<Option<String>> {
 pub fn restart() -> ! {
     let exe = std::env::current_exe();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match exe.and_then(|exe| std::process::Command::new(exe).args(&args).spawn()) {
+    match exe.and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(&args)
+            .env(crate::desktop::RESTARTED, "1")
+            .spawn()
+    }) {
         Ok(child) => {
             tracing::info!(pid = child.id(), "restarted after update");
             std::process::exit(0);

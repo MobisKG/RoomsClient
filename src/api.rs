@@ -10,9 +10,18 @@ pub struct AgentState {
     pub property_id: u64,
     pub name: String,
     pub token: String,
+    #[serde(default)]
+    pub property_name: Option<String>,
 }
 
 impl AgentState {
+    pub fn forget(path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
@@ -158,7 +167,81 @@ pub fn pair(base: &str, code: &str) -> Result<AgentState, ApiError> {
         property_id: p.property_id,
         name: p.name,
         token: p.token,
+        property_name: None,
     })
+}
+
+/// A pairing this computer offers through the QR on its screen.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairingOffer {
+    pub pairing_id: u64,
+    pub code: String,
+    pub qr: String,
+    pub poll_secret: String,
+}
+
+pub enum PairingState {
+    Pending,
+    Expired,
+    Paired(AgentState),
+}
+
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "RoomsClient".into())
+}
+
+pub fn start_pairing(base: &str) -> Result<PairingOffer, ApiError> {
+    let res = client(Some(Duration::from_secs(30)))
+        .post(format!("{}/agent/pairing", base.trim_end_matches('/')))
+        .json(&serde_json::json!({
+            "name": hostname(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+        }))
+        .send()?;
+    Ok(check(res)?.json()?)
+}
+
+#[derive(Debug, Deserialize)]
+struct PollAnswer {
+    status: String,
+    agent_id: Option<u64>,
+    property_id: Option<u64>,
+    property_name: Option<String>,
+    name: Option<String>,
+    token: Option<String>,
+}
+
+pub fn poll_pairing(base: &str, offer: &PairingOffer) -> Result<PairingState, ApiError> {
+    let res = client(Some(Duration::from_secs(30)))
+        .get(format!(
+            "{}/agent/pairing/{}",
+            base.trim_end_matches('/'),
+            offer.pairing_id
+        ))
+        .header("X-Poll-Secret", &offer.poll_secret)
+        .send()?;
+    if matches!(res.status().as_u16(), 404 | 410) {
+        return Ok(PairingState::Expired);
+    }
+    let a: PollAnswer = check(res)?.json()?;
+    match (a.status.as_str(), a.agent_id, a.property_id, a.token) {
+        ("paired", Some(agent_id), Some(property_id), Some(token)) => {
+            Ok(PairingState::Paired(AgentState {
+                agent_id,
+                property_id,
+                name: a.name.unwrap_or_default(),
+                token,
+                property_name: a.property_name,
+            }))
+        }
+        ("pending", ..) => Ok(PairingState::Pending),
+        _ => Ok(PairingState::Expired),
+    }
 }
 
 impl Api {
@@ -172,6 +255,30 @@ impl Api {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
+    }
+
+    /// "Sign out": the hotel forgets this scanner; a 401 means it already had.
+    pub fn unpair(&self) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url("/agent/unpair"))
+            .bearer_auth(&self.token)
+            .send()?;
+        match check(res) {
+            Ok(_) | Err(ApiError::Unauthorized) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The gateway's paired devices and how each is doing; the server keeps exactly this set.
+    pub fn devices(&self, devices: &[crate::devices::DeviceView]) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url("/agent/devices"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "devices": devices }))
+            .send()?;
+        check(res).map(|_| ())
     }
 
     pub fn heartbeat(&self, status: &serde_json::Value) -> Result<Vec<Command>, ApiError> {

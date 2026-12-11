@@ -40,6 +40,14 @@ pub struct Agent {
 }
 
 pub fn run(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
+    start(cfg, api, fake_camera)?;
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Starts every agent thread and returns; they live as long as the process.
+pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
     let queue = Arc::new(Queue::open(&cfg.server.queue_dir, cfg.server.max_queue)?);
     let health = Arc::new(Mutex::new(Health {
         camera: "not opened".into(),
@@ -81,7 +89,11 @@ pub fn run(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Resul
         updater::spawn(Duration::from_secs(cfg.update.interval_hours * 3600));
     }
 
-    agent.heartbeat_loop();
+    spawn("devices-report", {
+        let agent = agent.clone();
+        move || agent.devices_loop()
+    })?;
+    spawn("heartbeat", move || agent.heartbeat_loop())?;
     Ok(())
 }
 
@@ -92,8 +104,10 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
 
 impl Agent {
     fn set_camera(&self, state: impl Into<String>) {
+        let state = state.into();
+        crate::link::update(|l| l.camera = state.clone());
         if let Ok(mut h) = self.health.lock() {
-            h.camera = state.into();
+            h.camera = state;
         }
     }
 
@@ -102,11 +116,14 @@ impl Agent {
             Ok(h) => (h.camera.clone(), h.last_scan_at.clone()),
             Err(_) => ("unknown".into(), None),
         };
+        let queued = self.queue.len();
+        crate::link::update(|l| l.queue = queued);
         serde_json::json!({
             "camera": camera,
             "queue": self.queue.len(),
             "uptime_s": self.started.elapsed().as_secs(),
             "last_scan_at": last_scan_at,
+            "devices": crate::devices::report(),
         })
     }
 
@@ -246,6 +263,16 @@ impl Agent {
     fn execute(&self, cmd: &Command) {
         match cmd.name.as_str() {
             "scan" => {
+                let uid = cmd.payload.get("device").and_then(|v| v.as_str());
+                let device = match crate::devices::ready(
+                    crate::devices::catalog::kind::DOCUMENT_SCANNER,
+                    uid,
+                ) {
+                    Ok(d) => d,
+                    Err(code) => {
+                        return self.report(cmd, false, serde_json::json!({ "error": code }));
+                    }
+                };
                 let (tx, rx) = mpsc::channel();
                 let sent = self.scans.send(ScanRequest {
                     trigger: "api",
@@ -258,10 +285,13 @@ impl Agent {
                         .unwrap_or_else(|_| Err("scan timed out".into())),
                     Err(_) => Err("camera thread is gone".into()),
                 };
+                crate::devices::set_error(&device.uid, outcome.as_ref().err().cloned());
                 match outcome {
-                    Ok(scan_id) => {
-                        self.report(cmd, true, serde_json::json!({ "scan_id": scan_id }))
-                    }
+                    Ok(scan_id) => self.report(
+                        cmd,
+                        true,
+                        serde_json::json!({ "scan_id": scan_id, "device": device.uid }),
+                    ),
                     Err(e) => self.report(cmd, false, serde_json::json!({ "error": e })),
                 }
             }
@@ -300,15 +330,37 @@ impl Agent {
         let every = Duration::from_secs(self.cfg.server.heartbeat_minutes * 60);
         loop {
             match self.api.heartbeat(&self.status()) {
-                Ok(commands) => self.deliver(commands),
+                Ok(commands) => {
+                    crate::link::server(crate::link::Server::Online);
+                    self.deliver(commands)
+                }
                 Err(ApiError::Unauthorized) => {
+                    crate::link::server(crate::link::Server::Revoked);
                     tracing::error!(
                         "heartbeat refused: the agent was revoked or paired again; run `RoomsClient pair <code>`"
                     )
                 }
-                Err(e) => tracing::warn!("heartbeat failed: {e}"),
+                Err(e) => {
+                    crate::link::server(crate::link::Server::Offline(e.to_string()));
+                    tracing::warn!("heartbeat failed: {e}")
+                }
             }
             std::thread::sleep(every);
+        }
+    }
+
+    /// Tells the server about the devices whenever their list or a status changes.
+    fn devices_loop(&self) {
+        let mut sent = None;
+        loop {
+            let now = crate::devices::version();
+            if sent != Some(now) {
+                match self.api.devices(&crate::devices::report()) {
+                    Ok(()) => sent = Some(now),
+                    Err(e) => tracing::warn!("cannot report devices: {e}"),
+                }
+            }
+            std::thread::sleep(Duration::from_secs(if sent == Some(now) { 2 } else { 30 }));
         }
     }
 
@@ -319,10 +371,12 @@ impl Agent {
             match self.listen_once() {
                 Ok(()) => pause = Duration::from_secs(2),
                 Err(ApiError::Unauthorized) => {
+                    crate::link::server(crate::link::Server::Revoked);
                     tracing::error!("stream refused: agent is not authorized");
                     pause = Duration::from_secs(300);
                 }
                 Err(e) => {
+                    crate::link::server(crate::link::Server::Offline(e.to_string()));
                     tracing::warn!("command stream dropped: {e}");
                     pause = (pause * 2).min(Duration::from_secs(60));
                 }
@@ -335,6 +389,7 @@ impl Agent {
         let ticket = self.api.stream_ticket()?;
         let res = self.api.open_stream(&ticket)?;
         tracing::info!("command stream connected");
+        crate::link::server(crate::link::Server::Online);
         // Anything sent while we were away.
         self.deliver(self.api.commands()?);
 
