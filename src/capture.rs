@@ -112,25 +112,32 @@ pub fn open_camera(index: CameraIndex, resolution: &str) -> Result<Camera, Captu
 }
 
 /// At the same max resolution, YUY2/NV12 beats MJPEG for quality.
+/// Settles on a format the camera really lists, at the chosen size: uncompressed if it has one, at its fastest rate.
+/// nokhwa may pick a frame rate the device does not offer (2048x1536@1 on a Plustek X50 that only does @4), and
+/// Media Foundation then refuses to start the stream (0xC00D3704).
 fn prefer_uncompressed(cam: &mut Camera) {
     let current = cam.camera_format();
     let Ok(formats) = cam.compatible_camera_formats() else {
         return;
     };
-    let better = formats
-        .iter()
-        .filter(|f| f.resolution() == current.resolution())
+    let same_size = || {
+        formats
+            .iter()
+            .filter(|f| f.resolution() == current.resolution())
+    };
+    let best = same_size()
         .filter(|f| f.format() != nokhwa::utils::FrameFormat::MJPEG)
         .max_by_key(|f| f.frame_rate())
+        .or_else(|| same_size().max_by_key(|f| f.frame_rate()))
         .copied();
-    if current.format() != nokhwa::utils::FrameFormat::MJPEG {
+    let Some(fmt) = best else { return };
+    if fmt == current {
         return;
     }
-    let Some(fmt) = better else { return };
     if let Err(e) = cam.set_camera_requset(RequestedFormat::new::<RgbFormat>(
         RequestedFormatType::Exact(fmt),
     )) {
-        tracing::warn!("cannot switch to uncompressed {fmt}: {e}");
+        tracing::warn!("cannot switch to {fmt}: {e}");
     }
 }
 
