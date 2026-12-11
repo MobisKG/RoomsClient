@@ -86,12 +86,16 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         move || agent.stream_loop()
     })?;
     if cfg.update.enabled {
-        updater::spawn(Duration::from_secs(cfg.update.interval_hours * 3600));
+        updater::spawn(Duration::from_secs(cfg.update.interval_minutes * 60));
     }
 
     spawn("devices-report", {
         let agent = agent.clone();
         move || agent.devices_loop()
+    })?;
+    spawn("log-shipper", {
+        let api = agent.api.clone();
+        move || crate::remote_log::ship(api)
     })?;
     spawn("heartbeat", move || agent.heartbeat_loop())?;
     Ok(())
@@ -144,6 +148,7 @@ impl Agent {
                         source = Some(s);
                     }
                     Err(e) => {
+                        tracing::warn!("camera did not open: {e}");
                         self.set_camera(format!("error: {e}"));
                         let _ = req.reply.send(Err(e));
                         continue;
@@ -264,6 +269,7 @@ impl Agent {
         match cmd.name.as_str() {
             "scan" => {
                 let uid = cmd.payload.get("device").and_then(|v| v.as_str());
+                tracing::info!(command = cmd.id, payload = %cmd.payload, devices = ?crate::devices::report(), "scan requested");
                 let device = match crate::devices::ready(
                     crate::devices::catalog::kind::DOCUMENT_SCANNER,
                     uid,

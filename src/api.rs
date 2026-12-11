@@ -281,6 +281,16 @@ impl Api {
         check(res).map(|_| ())
     }
 
+    pub fn logs(&self, lines: &[crate::remote_log::Line]) -> Result<(), ApiError> {
+        let res = self
+            .http
+            .post(self.url("/agent/logs"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "lines": lines }))
+            .send()?;
+        check(res).map(|_| ())
+    }
+
     pub fn heartbeat(&self, status: &serde_json::Value) -> Result<Vec<Command>, ApiError> {
         let res = self
             .http

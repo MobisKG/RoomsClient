@@ -56,6 +56,9 @@ pub fn list_devices() -> Result<Vec<CameraInfo>, CaptureError> {
 /// Matches by VID/PID in the device path (hex on Windows/Linux, decimal on macOS), then by name.
 pub fn find_device(cfg: &CameraConfig) -> Result<CameraInfo, CaptureError> {
     let devices = list_devices()?;
+    for d in &devices {
+        tracing::debug!(index = %d.index(), name = %d.human_name(), description = %d.description(), misc = %d.misc(), "camera seen");
+    }
     let vid = cfg.vid.to_ascii_lowercase();
     let pid = cfg.pid.to_ascii_lowercase();
     let dec = |h: &str| u32::from_str_radix(h, 16).ok().map(|v| v.to_string());
@@ -100,6 +103,11 @@ pub fn open_camera(index: CameraIndex, resolution: &str) -> Result<Camera, Captu
         backend(),
     )?;
     prefer_uncompressed(&mut cam);
+    if let Ok(all) = cam.compatible_camera_formats() {
+        let list: Vec<String> = all.iter().map(|f| f.to_string()).collect();
+        tracing::debug!(formats = ?list, "formats the camera offers");
+    }
+    tracing::debug!(requested = resolution, chosen = %cam.camera_format(), "camera format");
     Ok(cam)
 }
 
@@ -147,11 +155,14 @@ pub struct DeviceSource {
 impl DeviceSource {
     pub fn open(cfg: &CameraConfig) -> Result<Self, CaptureError> {
         let info = find_device(cfg)?;
-        let mut cam = open_camera(info.index().clone(), &cfg.resolution)?;
+        tracing::debug!(device = %info.human_name(), misc = %info.misc(), "opening camera");
+        let mut cam = open_camera(info.index().clone(), &cfg.resolution)
+            .inspect_err(|e| tracing::warn!("open failed: {e:?}"))?;
         if cfg.manual_exposure {
             apply_manual_controls(&mut cam, cfg);
         }
-        cam.open_stream()?;
+        cam.open_stream()
+            .inspect_err(|e| tracing::warn!("stream start failed: {e:?}"))?;
         tracing::info!(device = %info.human_name(), format = %cam.camera_format(), "camera opened");
         Ok(Self {
             cam: std::mem::ManuallyDrop::new(cam),

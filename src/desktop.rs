@@ -3,6 +3,8 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Set on a restart the person asked for from the window: the new process opens it again.
+pub const SHOW_WINDOW: &str = "ROOMSCLIENT_SHOW_WINDOW";
 pub const RESTARTED: &str = "ROOMSCLIENT_RESTARTED";
 
 /// Where state, queue and logs live: started at login the working directory is not ours.

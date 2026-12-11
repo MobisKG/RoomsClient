@@ -29,6 +29,7 @@ pub fn run(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
     let token = ipc::issue_token()?;
     *CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
     crate::desktop::autostart();
+    crate::updater::ask_first(window_open);
     crate::devices::start(crate::devices_file(&cfg), fake_camera.is_some());
     ipc::serve(listener, token, handle);
 
@@ -37,8 +38,9 @@ pub fn run(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
         let cfg = cfg.clone();
         move || controller(cfg, fake_camera)
     })?;
-    // Nothing to do here until someone scans the QR: show it straight away.
-    if !paired || !tray::AVAILABLE {
+    // Nothing to do here until someone scans the QR: show it straight away. Also right after a
+    // restart the person asked for from the window.
+    if !paired || !tray::AVAILABLE || std::env::var_os(crate::desktop::SHOW_WINDOW).is_some() {
         show_window();
     }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), home = %crate::desktop::home().display(), "RoomsClient service started");
@@ -125,6 +127,7 @@ fn snapshot() -> Snapshot {
                 key: d.key,
             })
             .collect(),
+        update: crate::updater::status(),
         focus: FOCUS.load(Ordering::Relaxed),
     }
 }
@@ -151,6 +154,10 @@ fn handle(request: Request) -> serde_json::Value {
         }
         Request::Reset => {
             sign_out(false);
+            ok
+        }
+        Request::ApplyUpdate => {
+            crate::updater::apply_now();
             ok
         }
         Request::Quit => quit(),
@@ -194,6 +201,14 @@ pub fn show_window() {
         Ok(child) => *window = Some(child),
         Err(e) => tracing::error!("cannot open the window: {e}"),
     }
+}
+
+fn window_open() -> bool {
+    WINDOW
+        .lock()
+        .ok()
+        .and_then(|mut w| w.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+        .unwrap_or(false)
 }
 
 fn close_window() {

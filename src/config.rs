@@ -42,14 +42,14 @@ impl Default for ServerConfig {
 pub struct UpdateConfig {
     /// Self-update from GitHub releases while `run` is active.
     pub enabled: bool,
-    pub interval_hours: u64,
+    pub interval_minutes: u64,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval_hours: 6,
+            interval_minutes: 5,
         }
     }
 }
@@ -158,8 +158,8 @@ impl Config {
         if self.server.heartbeat_minutes == 0 {
             anyhow::bail!("server.heartbeat_minutes must be at least 1");
         }
-        if self.update.interval_hours == 0 {
-            anyhow::bail!("update.interval_hours must be at least 1");
+        if self.update.interval_minutes == 0 {
+            anyhow::bail!("update.interval_minutes must be at least 1");
         }
         Ok(())
     }

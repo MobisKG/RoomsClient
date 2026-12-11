@@ -102,6 +102,22 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Терезени жабууга болот: программа фондо иштей берет, белгиси сааттын жанында.",
             "You can close the window: the app keeps working in the background, icon next to the clock.",
         ),
+        "update_downloading" => (
+            "Скачивается обновление",
+            "Жаңыртуу жүктөлүүдө",
+            "Downloading update",
+        ),
+        "update_ready" => (
+            "Обновление готово к установке",
+            "Жаңыртуу орнотууга даяр",
+            "Update ready to install",
+        ),
+        "update_restart" => ("Перезапустить", "Кайра иштетүү", "Restart"),
+        "update_failed" => (
+            "Не удалось скачать обновление, попробуем позже",
+            "Жаңыртууну жүктөө ишке ашкан жок, кийинчерээк аракет кылабыз",
+            "Could not download the update, will try again later",
+        ),
         _ => ("", "", ""),
     };
     match lang {
