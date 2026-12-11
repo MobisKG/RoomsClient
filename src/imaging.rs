@@ -5,8 +5,18 @@ use image::{RgbImage, codecs::jpeg::JpegEncoder};
 use crate::capture::{CaptureError, FrameSource};
 use crate::config::{CameraConfig, ImageFormat, OutputConfig};
 
-/// Drops warm-up frames, then averages N frames to cut sensor noise.
+/// Lamp on, warm-up frames dropped, N frames averaged to cut sensor noise, lamp off.
 pub fn capture_still(
+    src: &mut dyn FrameSource,
+    cfg: &CameraConfig,
+) -> Result<RgbImage, CaptureError> {
+    src.lamp(true);
+    let r = frames_averaged(src, cfg);
+    src.lamp(false);
+    r
+}
+
+fn frames_averaged(
     src: &mut dyn FrameSource,
     cfg: &CameraConfig,
 ) -> Result<RgbImage, CaptureError> {

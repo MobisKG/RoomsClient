@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "rooms-client"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3870,6 +3870,8 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uuid",
+ "windows",
+ "windows-core",
  "windows-sys 0.59.0",
  "winit",
  "winresource",

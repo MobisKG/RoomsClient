@@ -28,6 +28,8 @@ pub enum CaptureError {
 pub trait FrameSource {
     fn frame(&mut self) -> Result<RgbImage, CaptureError>;
     fn describe(&self) -> String;
+    /// Scanner lamp around one capture; sources without one ignore it.
+    fn lamp(&mut self, _on: bool) {}
 }
 
 pub fn backend() -> ApiBackend {
@@ -157,6 +159,8 @@ pub fn sorted_formats(cam: &mut Camera) -> Vec<CameraFormat> {
 pub struct DeviceSource {
     cam: std::mem::ManuallyDrop<Camera>,
     name: String,
+    /// Device path of a Plustek scanner, whose lamp is switched per scan.
+    lamp: Option<String>,
 }
 
 impl DeviceSource {
@@ -165,6 +169,10 @@ impl DeviceSource {
         tracing::debug!(device = %info.human_name(), misc = %info.misc(), "opening camera");
         let mut cam = open_camera(info.index().clone(), &cfg.resolution)
             .inspect_err(|e| tracing::warn!("open failed: {e:?}"))?;
+        let plustek = is_plustek(&info);
+        if plustek {
+            apply_plustek_controls(&mut cam);
+        }
         if cfg.manual_exposure {
             apply_manual_controls(&mut cam, cfg);
         }
@@ -174,7 +182,35 @@ impl DeviceSource {
         Ok(Self {
             cam: std::mem::ManuallyDrop::new(cam),
             name: info.human_name(),
+            lamp: (plustek && cfg!(windows)).then(|| info.misc()),
         })
+    }
+}
+
+fn is_plustek(info: &CameraInfo) -> bool {
+    info.misc().to_ascii_lowercase().contains("vid_07b3")
+}
+
+/// The image controls Plustek's own software sets for a white-light scan (Camera.ini, CameraProp-2M-White).
+fn apply_plustek_controls(cam: &mut Camera) {
+    let wanted = [
+        (KnownCameraControl::Iris, 50),
+        (KnownCameraControl::Gamma, 64),
+        (KnownCameraControl::Brightness, 128),
+        (KnownCameraControl::Saturation, 13),
+        (KnownCameraControl::Sharpness, 0),
+        (KnownCameraControl::Hue, 0),
+        (KnownCameraControl::BacklightComp, 0),
+    ];
+    for (control, v) in wanted {
+        let before = cam
+            .camera_control(control)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|e| format!("unreadable: {e}"));
+        match cam.set_camera_control(control, ControlValueSetter::Integer(v)) {
+            Ok(()) => tracing::debug!(?control, value = v, before, "scanner control set"),
+            Err(e) => tracing::warn!("cannot set {control:?}={v} (was {before}): {e}"),
+        }
     }
 }
 
@@ -205,10 +241,30 @@ impl FrameSource for DeviceSource {
     fn describe(&self) -> String {
         format!("{} ({})", self.name, self.cam.camera_format())
     }
+
+    fn lamp(&mut self, on: bool) {
+        let Some(path) = &self.lamp else { return };
+        #[cfg(windows)]
+        match crate::plustek::lamp(path, on) {
+            Ok(()) => {
+                tracing::info!(on, "scanner lamp switched");
+                if on {
+                    std::thread::sleep(crate::plustek::LAMP_SETTLE);
+                }
+            }
+            Err(e) => tracing::warn!(
+                on,
+                "cannot switch the scanner lamp, the scan will be dark: {e:#}"
+            ),
+        }
+        #[cfg(not(windows))]
+        let _ = (path, on);
+    }
 }
 
 impl Drop for DeviceSource {
     fn drop(&mut self) {
+        self.lamp(false);
         let _ = self.cam.stop_stream();
         // SAFETY: taken once, the field is never touched after drop.
         release(unsafe { std::mem::ManuallyDrop::take(&mut self.cam) });
@@ -277,5 +333,82 @@ impl FrameSource for FakeSource {
             self.dir.display(),
             self.files.len()
         )
+    }
+}
+
+/// Media Foundation answers these when another program already streams from the camera.
+const BUSY_CODES: [&str; 3] = ["0xC00D3704", "0xC00D3E85", "0x80070020"];
+
+/// Programs known to grab the X50's camera, matched against running process names (lowercase, no .exe).
+const HOLDERS: [(&str, &str); 6] = [
+    ("securescan", "Plustek SecureScan"),
+    ("docaction", "Plustek DocAction"),
+    ("windowscamera", "Windows Camera"),
+    ("obs64", "OBS Studio"),
+    ("zoom", "Zoom"),
+    ("ms-teams", "Microsoft Teams"),
+];
+
+/// When a camera error means "someone else holds the camera": Some(the program, if a known one runs).
+pub fn busy(error: &str) -> Option<Option<String>> {
+    if !BUSY_CODES.iter().any(|c| error.contains(c)) {
+        return None;
+    }
+    let running = running_processes();
+    let holder = HOLDERS
+        .iter()
+        .find(|(exe, _)| running.iter().any(|p| p == exe))
+        .map(|(_, name)| name.to_string());
+    tracing::warn!(
+        holder = holder.as_deref().unwrap_or("unknown"),
+        "the scanner camera is busy: another program streams from it, close that program; running: {}",
+        running.join(", ")
+    );
+    Some(holder)
+}
+
+/// Lowercase process names without the .exe suffix.
+fn running_processes() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split(',').next())
+            .map(|n| {
+                n.trim_matches('"')
+                    .to_lowercase()
+                    .trim_end_matches(".exe")
+                    .to_string()
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    #[test]
+    fn only_busy_codes_count() {
+        assert_eq!(
+            super::busy("camera error: Could not capture frame: x (0xC00D3704)"),
+            Some(None)
+        );
+        assert_eq!(super::busy("scanner not found"), None);
     }
 }

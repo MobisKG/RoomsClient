@@ -9,6 +9,8 @@ mod devices;
 mod imaging;
 mod ipc;
 mod link;
+#[cfg(windows)]
+mod plustek;
 mod queue;
 mod remote_log;
 mod service;
