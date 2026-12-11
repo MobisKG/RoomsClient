@@ -20,3 +20,10 @@ local_dir = "./scans"
 [update]
 enabled = true            # self-update from GitHub releases while `run` is active
 interval_hours = 6
+
+[server]
+url = "https://api.rooms.kg"
+heartbeat_minutes = 5
+state_file = "agent-state.json"   # agent id and token after `RoomsClient pair <code>`
+queue_dir = "./queue"             # scans waiting for upload survive restarts
+max_queue = 500

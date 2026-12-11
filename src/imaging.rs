@@ -80,17 +80,26 @@ pub fn luma([r, g, b]: [u8; 3]) -> u8 {
     ((u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000) as u8
 }
 
+/// The image as the configured file format, ready to write or upload.
+pub fn encode(img: &RgbImage, out: &OutputConfig) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match out.format {
+        ImageFormat::Jpeg => {
+            JpegEncoder::new_with_quality(&mut bytes, out.jpeg_quality).encode_image(img)?
+        }
+        ImageFormat::Png => img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )?,
+    }
+    Ok(bytes)
+}
+
 pub fn save(img: &RgbImage, path: &Path, out: &OutputConfig) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    match out.format {
-        ImageFormat::Jpeg => {
-            let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-            JpegEncoder::new_with_quality(file, out.jpeg_quality).encode_image(img)?;
-        }
-        ImageFormat::Png => img.save_with_format(path, image::ImageFormat::Png)?,
-    }
+    std::fs::write(path, encode(img, out)?)?;
     Ok(())
 }
 

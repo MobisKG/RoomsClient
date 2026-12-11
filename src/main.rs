@@ -1,6 +1,9 @@
+mod agent;
+mod api;
 mod capture;
 mod config;
 mod imaging;
+mod queue;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -14,13 +17,13 @@ use config::Config;
 
 #[derive(Parser)]
 #[command(
-    name = "scanner-agent",
+    name = "RoomsClient",
     version,
-    about = "Background scan agent for Plustek SecureScan X50"
+    about = "Rooms KG client for the reception desk: document scanner agent"
 )]
 struct Cli {
     /// Path to the TOML config; defaults are used when the file is missing.
-    #[arg(long, global = true, default_value = "scanner-agent.toml")]
+    #[arg(long, global = true, default_value = "RoomsClient.toml")]
     config: PathBuf,
     /// Replay frames from a folder instead of the real scanner.
     #[arg(long, global = true)]
@@ -31,8 +34,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run in the background (auto-updates itself from GitHub releases).
+    /// Run in the background: heartbeat, command stream, scan uploads, self-update.
     Run,
+    /// Pair this computer with the hotel using the code from the cabinet.
+    Pair {
+        /// Code shown in the cabinet, e.g. K7QM-4XPA.
+        code: String,
+    },
     /// Check GitHub for a newer release and install it now.
     Update,
     /// List cameras with their formats and controls.
@@ -74,7 +82,7 @@ fn main() {
 
 fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::prelude::*;
-    let file = tracing_appender::rolling::daily("logs", "scanner-agent.log");
+    let file = tracing_appender::rolling::daily("logs", "RoomsClient.log");
     let (writer, guard) = tracing_appender::non_blocking(file);
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -99,12 +107,13 @@ fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     let cfg = Config::load(&cli.config)?;
-    let uses_camera = !matches!(cli.command, Command::Run | Command::Update);
+    let uses_camera = !matches!(cli.command, Command::Update | Command::Pair { .. });
     if uses_camera && cli.fake_camera.is_none() {
         capture::init();
     }
     match cli.command {
-        Command::Run => run_agent(&cfg),
+        Command::Run => run_agent(cfg, cli.fake_camera),
+        Command::Pair { code } => pair(&cfg, &code),
         Command::Update => {
             match updater::install_latest()? {
                 Some(v) => println!("updated to {v}"),
@@ -187,7 +196,7 @@ fn devices() -> anyhow::Result<()> {
 }
 
 fn diagnose(cfg: &Config, fake: Option<&Path>, out: &Path) -> anyhow::Result<()> {
-    println!("== scanner-agent {} diagnose", env!("CARGO_PKG_VERSION"));
+    println!("== RoomsClient {} diagnose", env!("CARGO_PKG_VERSION"));
     println!("os: {} {}", std::env::consts::OS, std::env::consts::ARCH);
     println!("backend: {:?}", capture::backend());
     println!(
@@ -305,15 +314,28 @@ fn record(
     Ok(())
 }
 
-fn run_agent(cfg: &Config) -> anyhow::Result<()> {
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "scanner-agent started");
-    if cfg.update.enabled {
-        updater::spawn(std::time::Duration::from_secs(
-            cfg.update.interval_hours * 3600,
-        ));
-    }
-    // Lid detector and HTTP API plug in here in the next stages.
-    loop {
-        std::thread::park();
-    }
+fn pair(cfg: &Config, code: &str) -> anyhow::Result<()> {
+    let state = api::pair(&cfg.server.url, code)?;
+    state.save(&cfg.server.state_file)?;
+    println!(
+        "paired as \"{}\" (agent {}, hotel {}); token saved to {}",
+        state.name,
+        state.agent_id,
+        state.property_id,
+        cfg.server.state_file.display()
+    );
+    Ok(())
+}
+
+fn run_agent(cfg: Config, fake_camera: Option<PathBuf>) -> anyhow::Result<()> {
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "RoomsClient started");
+    let Some(state) = api::AgentState::load(&cfg.server.state_file)? else {
+        anyhow::bail!(
+            "not paired yet: run `RoomsClient pair <code>` with the code from the cabinet ({} missing)",
+            cfg.server.state_file.display()
+        );
+    };
+    tracing::info!(agent_id = state.agent_id, server = %cfg.server.url, "agent identity loaded");
+    let api = api::Api::new(&cfg.server.url, &state.token);
+    agent::run(cfg, api, fake_camera)
 }

@@ -62,12 +62,12 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME}"
           [[ "$GITHUB_REF_TYPE" == "tag" ]] || version="dev-${GITHUB_SHA::7}"
-          name="scanner-agent-${version}-${{ matrix.target }}"
+          name="RoomsClient-${version}-${{ matrix.target }}"
           # Flat archive: the self-updater expects the binary at the archive root.
           mkdir -p stage dist
-          bin=scanner-agent
-          [[ "${{ runner.os }}" == "Windows" ]] && bin=scanner-agent.exe
-          cp "target/${{ matrix.target }}/release/$bin" README.md scanner-agent.example.toml stage/
+          bin=RoomsClient
+          [[ "${{ runner.os }}" == "Windows" ]] && bin=RoomsClient.exe
+          cp "target/${{ matrix.target }}/release/$bin" README.md RoomsClient.example.toml stage/
           cd stage
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
             7z a -tzip "../dist/$name.zip" . > /dev/null
@@ -79,7 +79,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: scanner-agent-${{ matrix.target }}
+          name: RoomsClient-${{ matrix.target }}
           path: ${{ env.ASSET }}
           if-no-files-found: error
 

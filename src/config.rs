@@ -9,6 +9,32 @@ pub struct Config {
     pub camera: CameraConfig,
     pub output: OutputConfig,
     pub update: UpdateConfig,
+    pub server: ServerConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Base URL of the Rooms KG API.
+    pub url: String,
+    pub heartbeat_minutes: u64,
+    /// Where the pairing result (agent id and token) is kept.
+    pub state_file: PathBuf,
+    /// Scans waiting to be uploaded survive restarts here.
+    pub queue_dir: PathBuf,
+    pub max_queue: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://api.rooms.kg".into(),
+            heartbeat_minutes: 5,
+            state_file: PathBuf::from("agent-state.json"),
+            queue_dir: PathBuf::from("./queue"),
+            max_queue: 500,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +101,7 @@ impl Default for Config {
             camera: CameraConfig::default(),
             output: OutputConfig::default(),
             update: UpdateConfig::default(),
+            server: ServerConfig::default(),
         }
     }
 }
@@ -127,10 +154,24 @@ impl Config {
             anyhow::bail!("camera.average_frames must be at least 1");
         }
         parse_resolution(&self.camera.resolution)?;
+        check_server_url(&self.server.url)?;
+        if self.server.heartbeat_minutes == 0 {
+            anyhow::bail!("server.heartbeat_minutes must be at least 1");
+        }
         if self.update.interval_hours == 0 {
             anyhow::bail!("update.interval_hours must be at least 1");
         }
         Ok(())
+    }
+}
+
+/// HTTPS only; plain HTTP is allowed just for a backend on this machine (development).
+pub fn check_server_url(url: &str) -> anyhow::Result<()> {
+    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
+    if url.starts_with("https://") || local.iter().any(|p| url.starts_with(p)) {
+        Ok(())
+    } else {
+        anyhow::bail!("server.url must use https:// (got {url:?})")
     }
 }
 
@@ -154,6 +195,13 @@ mod tests {
         assert_eq!(parse_resolution("max").ok(), Some(None));
         assert_eq!(parse_resolution("2592x1944").ok(), Some(Some((2592, 1944))));
         assert!(parse_resolution("abc").is_err());
+    }
+
+    #[test]
+    fn server_url_must_be_https_unless_local() {
+        assert!(check_server_url("https://api.rooms.kg").is_ok());
+        assert!(check_server_url("http://localhost:8000").is_ok());
+        assert!(check_server_url("http://api.rooms.kg").is_err());
     }
 
     #[test]

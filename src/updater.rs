@@ -3,7 +3,7 @@ use std::time::Duration;
 use self_update::VersionStatus;
 
 const REPO_OWNER: &str = "MobisKG";
-const REPO_NAME: &str = "pms-client";
+const REPO_NAME: &str = "RoomsClient";
 
 /// Checks the latest GitHub release and, if newer, replaces the running binary.
 /// Returns the new version when an update was installed.
@@ -11,7 +11,7 @@ pub fn install_latest() -> anyhow::Result<Option<String>> {
     let status = self_update::backends::github::Update::configure()
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
-        .bin_name("scanner-agent")
+        .bin_name("RoomsClient")
         .current_version(self_update::cargo_crate_version!())
         .unattended()
         .build()?
