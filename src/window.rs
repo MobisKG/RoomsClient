@@ -57,7 +57,12 @@ pub fn run() -> anyhow::Result<()> {
         }
     })?;
 
-    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))?.to_rgba8();
+    // Rounded like the platform's own icons: inset on macOS (Dock grid), edge to edge on Windows.
+    #[cfg(target_os = "macos")]
+    let icon: &[u8] = include_bytes!("../assets/icon-mac.png");
+    #[cfg(not(target_os = "macos"))]
+    let icon: &[u8] = include_bytes!("../assets/icon-win.png");
+    let img = image::load_from_memory(icon)?.to_rgba8();
     let (w, h) = img.dimensions();
     let options = eframe::NativeOptions {
         renderer: if cfg!(windows) {
@@ -175,6 +180,9 @@ impl eframe::App for Window {
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                if let Some(s) = &snap {
+                    update_banner(ui, l, &s.update);
+                }
                 // Only where a tray icon exists; elsewhere a second launch reopens the window.
                 if cfg!(any(windows, target_os = "macos")) {
                     ui.label(egui::RichText::new(t(l, "hidden")).weak().small());
@@ -396,4 +404,57 @@ impl Window {
                 }
             });
     }
+}
+
+/// Download progress, then the Restart button; the service swaps the exe when it is pressed.
+fn update_banner(ui: &mut egui::Ui, l: Lang, status: &crate::updater::Status) {
+    use crate::updater::Status;
+    match status {
+        Status::Idle => {}
+        Status::Downloading {
+            version,
+            done,
+            total,
+        } => {
+            let mb = |b: u64| b as f32 / 1_048_576.0;
+            let (fraction, size) = match total {
+                Some(t) if *t > 0 => (
+                    Some(*done as f32 / *t as f32),
+                    format!("{:.1} / {:.1} MB", mb(*done), mb(*t)),
+                ),
+                _ => (None, format!("{:.1} MB", mb(*done))),
+            };
+            ui.add_space(6.0);
+            let mut bar = egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                .text(size)
+                .fill(ACCENT);
+            if fraction.is_none() {
+                bar = bar.animate(true);
+            }
+            ui.add(bar);
+            ui.label(
+                egui::RichText::new(format!("{} {version}", t(l, "update_downloading"))).small(),
+            );
+        }
+        Status::Ready { version } => {
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(t(l, "update_restart")).color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT),
+                )
+                .clicked()
+            {
+                send(Request::ApplyUpdate);
+            }
+            ui.label(egui::RichText::new(format!("{} {version}", t(l, "update_ready"))).strong());
+        }
+        Status::Failed { error, .. } => {
+            ui.label(egui::RichText::new(t(l, "update_failed")).weak().small())
+                .on_hover_text(error);
+        }
+    }
+    ui.add_space(4.0);
 }

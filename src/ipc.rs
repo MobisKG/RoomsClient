@@ -51,6 +51,7 @@ pub struct Snapshot {
     pub server: String,
     pub queue: usize,
     pub devices: Vec<Device>,
+    pub update: crate::updater::Status,
     /// Grows each time someone asks to see the window (tray click, second launch): the window comes forward.
     pub focus: u64,
 }
@@ -69,6 +70,8 @@ pub enum Request {
     },
     /// Unpair from the hotel and show a new QR.
     SignOut,
+    /// Install the downloaded update and restart.
+    ApplyUpdate,
     /// The server already dropped this agent: forget it locally and show a new QR.
     Reset,
     Quit,

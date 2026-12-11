@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "rooms-client"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3857,6 +3857,7 @@ dependencies = [
  "nusb",
  "qrcode",
  "reqwest",
+ "self-replace",
  "self_update",
  "serde",
  "serde_json",
@@ -3865,6 +3866,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-appender",
+ "tracing-log",
  "tracing-subscriber",
  "tray-icon",
  "uuid",

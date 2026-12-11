@@ -10,13 +10,34 @@ pub fn capture_still(
     src: &mut dyn FrameSource,
     cfg: &CameraConfig,
 ) -> Result<RgbImage, CaptureError> {
-    for _ in 0..cfg.warmup_frames {
-        src.frame()?;
+    let started = std::time::Instant::now();
+    tracing::debug!(source = %src.describe(), warmup = cfg.warmup_frames, average = cfg.average_frames, "capture started");
+    for i in 0..cfg.warmup_frames {
+        let t = std::time::Instant::now();
+        src.frame()
+            .inspect_err(|e| tracing::warn!(frame = i, phase = "warmup", "frame failed: {e:?}"))?;
+        tracing::trace!(
+            frame = i,
+            ms = t.elapsed().as_millis() as u64,
+            "warm-up frame"
+        );
     }
     let mut frames = Vec::with_capacity(cfg.average_frames as usize);
-    for _ in 0..cfg.average_frames.max(1) {
-        frames.push(src.frame()?);
+    for i in 0..cfg.average_frames.max(1) {
+        let t = std::time::Instant::now();
+        let f = src
+            .frame()
+            .inspect_err(|e| tracing::warn!(frame = i, phase = "average", "frame failed: {e:?}"))?;
+        tracing::trace!(
+            frame = i,
+            ms = t.elapsed().as_millis() as u64,
+            w = f.width(),
+            h = f.height(),
+            "frame"
+        );
+        frames.push(f);
     }
+    tracing::debug!(ms = started.elapsed().as_millis() as u64, "capture done");
     Ok(average(&frames).unwrap_or_else(|| frames.swap_remove(0)))
 }
 

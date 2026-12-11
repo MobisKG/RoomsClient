@@ -10,6 +10,7 @@ mod imaging;
 mod ipc;
 mod link;
 mod queue;
+mod remote_log;
 mod service;
 mod texts;
 mod updater;
@@ -102,7 +103,8 @@ fn main() {
     } else {
         "RoomsClient.log"
     };
-    let _guard = init_logging(log);
+    // The window has nothing to ship with; the service (and `run`) send their log to the server.
+    let _guard = init_logging(log, !matches!(cli.command, Some(Command::Window)));
     if let Err(e) = run(cli) {
         tracing::error!("{e:#}");
         eprintln!("error: {e:#}");
@@ -110,7 +112,7 @@ fn main() {
     }
 }
 
-fn init_logging(name: &str) -> tracing_appender::non_blocking::WorkerGuard {
+fn init_logging(name: &str, remote: bool) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::prelude::*;
     let file = tracing_appender::rolling::daily("logs", name);
     let (writer, guard) = tracing_appender::non_blocking(file);
@@ -131,6 +133,7 @@ fn init_logging(name: &str) -> tracing_appender::non_blocking::WorkerGuard {
                 .with_writer(writer)
                 .with_filter(filter()),
         )
+        .with(remote.then(|| remote_log::Layer.with_filter(remote_log::filter())))
         .init();
     guard
 }

@@ -19,7 +19,7 @@ local_dir = "./scans"
 
 [update]
 enabled = true            # self-update from GitHub releases while `run` is active
-interval_hours = 6
+interval_minutes = 5
 
 [server]
 url = "https://api.rooms.kg"
