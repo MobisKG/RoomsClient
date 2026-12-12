@@ -68,6 +68,10 @@ pub struct CameraConfig {
     pub exposure: Option<i64>,
     pub gain: Option<i64>,
     pub white_balance: Option<i64>,
+    /// Scan by itself when the scanner's lid closes (scanners that report it).
+    pub lid_scan: bool,
+    /// Sound the scanner's buzzer after a scan.
+    pub beep: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +123,8 @@ impl Default for CameraConfig {
             exposure: None,
             gain: None,
             white_balance: None,
+            lid_scan: true,
+            beep: true,
         }
     }
 }

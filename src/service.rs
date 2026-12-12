@@ -122,6 +122,8 @@ fn snapshot() -> Snapshot {
                 name: d.name,
                 status: d.status,
                 error: d.error,
+                busy_with: d.busy_with,
+                ready: d.ready,
                 paired: d.paired,
                 download: d.download.map(String::from),
                 key: d.key,

@@ -327,12 +327,18 @@ impl Window {
                                 t(l, "st_needs_driver"),
                             ),
                             (false, _) => (egui::Color32::GRAY, t(l, "st_found")),
+                            (true, Status::Connected) if d.ready => {
+                                (egui::Color32::from_rgb(0x2e, 0x9e, 0x4f), t(l, "st_ready"))
+                            }
                             (true, Status::Connected) => (
-                                egui::Color32::from_rgb(0x2e, 0x9e, 0x4f),
-                                t(l, "st_connected"),
+                                egui::Color32::from_rgb(0xc8, 0x8a, 0x12),
+                                t(l, "st_checking"),
                             ),
                             (true, Status::Disconnected) => {
                                 (egui::Color32::GRAY, t(l, "st_disconnected"))
+                            }
+                            (true, _) if d.busy_with.is_some() => {
+                                (egui::Color32::from_rgb(0xc4, 0x3d, 0x2e), t(l, "st_busy"))
                             }
                             (true, Status::Error) => {
                                 (egui::Color32::from_rgb(0xc4, 0x3d, 0x2e), t(l, "st_error"))
@@ -389,6 +395,12 @@ impl Window {
                         });
                         if self.forgetting.as_deref() == Some(d.uid.as_str()) {
                             ui.label(egui::RichText::new(t(l, "forget_ask")).small());
+                        }
+                        if let Some(app) = &d.busy_with {
+                            ui.label(
+                                egui::RichText::new(t(l, "busy_with").replace("{app}", app))
+                                    .small(),
+                            );
                         }
                         if d.status == Status::NeedsDriver {
                             match &d.download {

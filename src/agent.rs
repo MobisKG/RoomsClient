@@ -14,6 +14,9 @@ use crate::imaging;
 use crate::queue::{Pending, Queue};
 use crate::updater;
 
+/// The trigger of a request that only proves the scanner works: nothing is scanned or sent.
+const CHECK: &str = "check";
+
 /// A scan asked of the camera thread; the reply carries the queued scan id.
 struct ScanRequest {
     trigger: &'static str,
@@ -54,6 +57,8 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         ..Health::default()
     }));
 
+    #[cfg(any(windows, target_os = "macos"))]
+    let fake_given = fake_camera.is_some();
     let (scan_tx, scan_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel();
@@ -89,6 +94,18 @@ pub fn start(cfg: Config, api: Api, fake_camera: Option<PathBuf>) -> anyhow::Res
         updater::spawn(Duration::from_secs(cfg.update.interval_minutes * 60));
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    if cfg.camera.lid_scan && !fake_given {
+        spawn("lid", {
+            let agent = agent.clone();
+            move || agent.lid_loop()
+        })?;
+    }
+
+    spawn("readiness", {
+        let agent = agent.clone();
+        move || agent.readiness_loop()
+    })?;
     spawn("devices-report", {
         let agent = agent.clone();
         move || agent.devices_loop()
@@ -131,7 +148,7 @@ impl Agent {
         })
     }
 
-    /// The only owner of the camera: kept open between scans, reopened after an error.
+    /// The only owner of the camera: kept open between scans where the platform allows it, reopened after an error.
     fn camera_loop(&self, requests: Receiver<ScanRequest>, fake: Option<PathBuf>) {
         let mut source: Option<Box<dyn FrameSource>> = None;
         for req in requests {
@@ -150,15 +167,27 @@ impl Agent {
                     Err(e) => {
                         tracing::warn!("camera did not open: {e}");
                         self.set_camera(format!("error: {e}"));
+                        crate::devices::set_scanner_ready(false);
                         let _ = req.reply.send(Err(e));
                         continue;
                     }
                 }
             }
             let Some(src) = source.as_mut() else { continue };
-            match self.scan_into_queue(src.as_mut(), req.trigger, req.command_id) {
+            let outcome = if req.trigger == CHECK {
+                src.check()
+                    .map(|()| String::new())
+                    .map_err(anyhow::Error::msg)
+            } else {
+                self.scan_into_queue(src.as_mut(), req.trigger, req.command_id)
+            };
+            crate::devices::set_scanner_ready(outcome.is_ok());
+            match outcome {
                 Ok(id) => {
                     self.set_camera("ok");
+                    if !src.may_stay_open() {
+                        source = None;
+                    }
                     let _ = req.reply.send(Ok(id));
                 }
                 Err(e) => {
@@ -168,6 +197,114 @@ impl Agent {
                     let _ = req.reply.send(Err(e.to_string()));
                 }
             }
+        }
+    }
+
+    /// Proves the scanner works after a start, a replug, a failure or another program letting it go:
+    /// only then does the window show it as ready.
+    fn readiness_loop(&self) {
+        const POLL: Duration = Duration::from_secs(2);
+        const RETRY: Duration = Duration::from_secs(10);
+        loop {
+            std::thread::sleep(POLL);
+            let Some(device) = crate::devices::scanner_to_check() else {
+                continue;
+            };
+            let (tx, rx) = mpsc::channel();
+            let request = ScanRequest {
+                trigger: CHECK,
+                command_id: None,
+                reply: tx,
+            };
+            if self.scans.send(request).is_err() {
+                return;
+            }
+            let outcome = rx
+                .recv_timeout(Duration::from_secs(90))
+                .unwrap_or_else(|_| Err("the scanner does not answer".into()));
+            let failed = outcome.is_err();
+            crate::devices::set_error(&device.uid, outcome.err());
+            if failed {
+                std::thread::sleep(RETRY);
+            }
+        }
+    }
+
+    /// Scans by itself each time the glass gets covered; the sensor is re-found after an unplug.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn lid_loop(&self) {
+        const POLL: Duration = Duration::from_millis(200);
+        const RETRY: Duration = Duration::from_secs(10);
+        /// Polls the glass must stay covered before the lamp comes on: about Plustek's own half second
+        /// (Camera.ini, FirstDelay). The lid gets closed while the lamp warms up.
+        const SETTLED: u32 = 3;
+        /// Polls the glass must be seen uncovered before the next covering counts as a new page.
+        const ARMED: u32 = 3;
+        loop {
+            let lid = crate::capture::find_device(&self.cfg.camera)
+                .ok()
+                .filter(crate::capture::is_plustek)
+                .and_then(|info| {
+                    crate::plustek::Lid::open(&info.misc())
+                        .inspect_err(|e| tracing::debug!("lid sensor did not open: {e:#}"))
+                        .ok()
+                });
+            let Some(lid) = lid else {
+                std::thread::sleep(RETRY);
+                continue;
+            };
+            tracing::info!("watching the scanner lid");
+            // A lid found closed at start is not a closing: wait to see it open first.
+            let (mut armed, mut closed_for, mut open_for, mut last) = (false, 0u32, 0u32, None);
+            loop {
+                // The scanner's own lamp lights the sensor: a page lying still would look laid anew.
+                // Another program at the scanner uses the same registers: its answers come out as ours.
+                // A scanner nobody added, or one that was forgotten, must not take anybody's passport.
+                if crate::plustek::lamp_blinds_sensor()
+                    || crate::devices::scanner_held()
+                    || !crate::devices::scanner_paired()
+                {
+                    (armed, closed_for, open_for, last) = (false, 0, 0, None);
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+                let raw = match lid.raw() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("lid sensor lost: {e:#}");
+                        break;
+                    }
+                };
+                if last != Some(raw) {
+                    tracing::debug!(raw = format!("{raw:02x}"), "lid sensor");
+                    last = Some(raw);
+                }
+                let closed = crate::plustek::Lid::is_closed(raw);
+                (closed_for, open_for) = if closed {
+                    (closed_for + 1, 0)
+                } else {
+                    (0, open_for + 1)
+                };
+                armed |= open_for >= ARMED;
+                if armed && closed_for == SETTLED {
+                    armed = false;
+                    tracing::info!("lid closed, scanning");
+                    let (tx, rx) = mpsc::channel();
+                    let sent = self.scans.send(ScanRequest {
+                        trigger: "lid",
+                        command_id: None,
+                        reply: tx,
+                    });
+                    if sent.is_ok()
+                        && let Ok(Err(e)) = rx.recv_timeout(Duration::from_secs(90))
+                    {
+                        tracing::warn!("lid scan failed: {e}");
+                    }
+                    last = None;
+                }
+                std::thread::sleep(POLL);
+            }
+            std::thread::sleep(RETRY);
         }
     }
 

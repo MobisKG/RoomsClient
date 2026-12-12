@@ -30,6 +30,16 @@ pub trait FrameSource {
     fn describe(&self) -> String;
     /// Scanner lamp around one capture; sources without one ignore it.
     fn lamp(&mut self, _on: bool) {}
+    /// Tells the person at the desk the page is taken.
+    fn done(&mut self) {}
+    /// Proof that a scan would work now: a frame comes, and whatever else the source needs answers.
+    fn check(&mut self) -> Result<(), String> {
+        self.frame().map(|_| ()).map_err(|e| e.to_string())
+    }
+    /// False when an idle open source must be closed after each scan.
+    fn may_stay_open(&self) -> bool {
+        true
+    }
 }
 
 pub fn backend() -> ApiBackend {
@@ -161,6 +171,8 @@ pub struct DeviceSource {
     name: String,
     /// Device path of a Plustek scanner, whose lamp is switched per scan.
     lamp: Option<String>,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    beep: bool,
 }
 
 impl DeviceSource {
@@ -171,7 +183,12 @@ impl DeviceSource {
             .inspect_err(|e| tracing::warn!("open failed: {e:?}"))?;
         let plustek = is_plustek(&info);
         if plustek {
+            #[cfg(not(target_os = "macos"))]
             apply_plustek_controls(&mut cam);
+            #[cfg(target_os = "macos")]
+            if let Err(e) = crate::plustek::set_iris(&info.misc(), PLUSTEK_IRIS) {
+                tracing::warn!("cannot set the scanner's exposure: {e:#}");
+            }
         }
         if cfg.manual_exposure {
             apply_manual_controls(&mut cam, cfg);
@@ -182,19 +199,26 @@ impl DeviceSource {
         Ok(Self {
             cam: std::mem::ManuallyDrop::new(cam),
             name: info.human_name(),
-            lamp: (plustek && cfg!(windows)).then(|| info.misc()),
+            lamp: (plustek && cfg!(any(windows, target_os = "macos"))).then(|| info.misc()),
+            beep: cfg.beep,
         })
     }
 }
 
-fn is_plustek(info: &CameraInfo) -> bool {
-    info.misc().to_ascii_lowercase().contains("vid_07b3")
+pub fn is_plustek(info: &CameraInfo) -> bool {
+    let id = info.misc().to_ascii_lowercase();
+    // Windows gives a device path; macOS the hex of location, vendor and product.
+    id.contains("vid_07b3") || (cfg!(target_os = "macos") && id.ends_with("07b31505"))
 }
 
+/// Iris is the exposure here. Plustek's own 50 clips a fifth of a passport page to white on video frames; 40 clips 2%.
+const PLUSTEK_IRIS: i64 = 40;
+
 /// The image controls Plustek's own software sets for a white-light scan (Camera.ini, CameraProp-2M-White).
+#[cfg(not(target_os = "macos"))]
 fn apply_plustek_controls(cam: &mut Camera) {
     let wanted = [
-        (KnownCameraControl::Iris, 50),
+        (KnownCameraControl::Iris, PLUSTEK_IRIS),
         (KnownCameraControl::Gamma, 64),
         (KnownCameraControl::Brightness, 128),
         (KnownCameraControl::Saturation, 13),
@@ -233,7 +257,15 @@ impl FrameSource for DeviceSource {
         let buf = self.cam.frame()?;
         let res = buf.resolution();
         let mut data = vec![0u8; (res.width() * res.height() * 3) as usize];
-        buf.decode_image_to_buffer::<RgbFormat>(&mut data)?;
+        let packed = (res.width() * res.height() * 2) as usize;
+        if buf.source_frame_format() == nokhwa::utils::FrameFormat::YUYV
+            && buf.buffer().len() > packed
+        {
+            // macOS pads the frame at the end, and nokhwa refuses any length but the exact one.
+            nokhwa::utils::buf_yuyv422_to_rgb(&buf.buffer()[..packed], &mut data, false)?;
+        } else {
+            buf.decode_image_to_buffer::<RgbFormat>(&mut data)?;
+        }
         RgbImage::from_raw(res.width(), res.height(), data)
             .ok_or_else(|| CaptureError::Fake("decoded buffer size mismatch".into()))
     }
@@ -244,7 +276,7 @@ impl FrameSource for DeviceSource {
 
     fn lamp(&mut self, on: bool) {
         let Some(path) = &self.lamp else { return };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         match crate::plustek::lamp(path, on) {
             Ok(()) => {
                 tracing::info!(on, "scanner lamp switched");
@@ -257,8 +289,33 @@ impl FrameSource for DeviceSource {
                 "cannot switch the scanner lamp, the scan will be dark: {e:#}"
             ),
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = (path, on);
+    }
+
+    fn done(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.beep
+            && let Some(path) = &self.lamp
+            && let Err(e) = crate::plustek::beep(path)
+        {
+            tracing::debug!("scanner did not beep: {e:#}");
+        }
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        self.frame().map_err(|e| e.to_string())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(path) = &self.lamp {
+            crate::plustek::probe(path).map_err(|e| format!("the lamp does not answer: {e:#}"))?;
+        }
+        Ok(())
+    }
+
+    /// nokhwa queues macOS frames without a limit while nobody reads them: about 1 GB a minute, and the next
+    /// scan would get the oldest of them.
+    fn may_stay_open(&self) -> bool {
+        !cfg!(target_os = "macos")
     }
 }
 
@@ -339,66 +396,18 @@ impl FrameSource for FakeSource {
 /// Media Foundation answers these when another program already streams from the camera.
 const BUSY_CODES: [&str; 3] = ["0xC00D3704", "0xC00D3E85", "0x80070020"];
 
-/// Programs known to grab the X50's camera, matched against running process names (lowercase, no .exe).
-const HOLDERS: [(&str, &str); 6] = [
-    ("securescan", "Plustek SecureScan"),
-    ("docaction", "Plustek DocAction"),
-    ("windowscamera", "Windows Camera"),
-    ("obs64", "OBS Studio"),
-    ("zoom", "Zoom"),
-    ("ms-teams", "Microsoft Teams"),
-];
-
 /// When a camera error means "someone else holds the camera": Some(the program, if a known one runs).
 pub fn busy(error: &str) -> Option<Option<String>> {
     if !BUSY_CODES.iter().any(|c| error.contains(c)) {
         return None;
     }
-    let running = running_processes();
-    let holder = HOLDERS
-        .iter()
-        .find(|(exe, _)| running.iter().any(|p| p == exe))
-        .map(|(_, name)| name.to_string());
+    let holder = crate::holder::after_busy();
     tracing::warn!(
         holder = holder.as_deref().unwrap_or("unknown"),
         "the scanner camera is busy: another program streams from it, close that program; running: {}",
-        running.join(", ")
+        crate::holder::running_processes().join(", ")
     );
     Some(holder)
-}
-
-/// Lowercase process names without the .exe suffix.
-fn running_processes() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/fo", "csv", "/nh"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.split(',').next())
-            .map(|n| {
-                n.trim_matches('"')
-                    .to_lowercase()
-                    .trim_end_matches(".exe")
-                    .to_string()
-            })
-            .filter(|n| !n.is_empty())
-            .collect();
-        names.sort();
-        names.dedup();
-        names
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
 }
 
 #[cfg(test)]

@@ -43,6 +43,12 @@ pub struct DeviceView {
     pub status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Another program on this computer that holds the device; the server gets it in `error`.
+    #[serde(skip)]
+    pub busy_with: Option<String>,
+    /// Proven able to work right now, not merely plugged in.
+    #[serde(skip)]
+    pub ready: bool,
     #[serde(skip)]
     pub paired: bool,
     #[serde(skip)]
@@ -57,6 +63,10 @@ struct State {
     seen: Vec<Seen>,
     /// Errors reported by drivers at work (a scan that failed), by uid, with when they happened.
     errors: HashMap<String, (String, std::time::Instant)>,
+    /// The program holding the scanner's camera, as of the last look.
+    holder: Option<String>,
+    /// The scanner gave a frame and nothing went wrong since.
+    scanner_ready: bool,
     version: u64,
 }
 
@@ -103,7 +113,14 @@ pub fn start(file: PathBuf, fake_camera: bool) {
 }
 
 fn refresh() {
-    let mut seen = discover();
+    let (mut seen, cameras) = discover();
+    let is_scanner = |d: &Seen| d.model.kind == catalog::kind::DOCUMENT_SCANNER;
+    // Only a real scanner has a camera that another program can hold.
+    let holder = seen
+        .iter()
+        .any(is_scanner)
+        .then(|| crate::holder::current(cameras == Some(1)))
+        .flatten();
     if FAKE.load(std::sync::atomic::Ordering::Relaxed) {
         seen.push(Seen {
             model: &catalog::FAKE_SCANNER,
@@ -111,6 +128,7 @@ fn refresh() {
             driver_ok: true,
         });
     }
+    let scanner_here = seen.iter().any(is_scanner);
     let changed = with(|s| {
         let before = keys(&s.seen);
         let after = keys(&seen);
@@ -127,7 +145,20 @@ fn refresh() {
         });
         let cleared = errors != s.errors.len();
         s.seen = seen;
-        before != after || cleared
+        let taken = s.holder != holder;
+        if taken {
+            match &holder {
+                Some(p) => tracing::warn!("the scanner is held by another program: {p}"),
+                None => tracing::info!("the scanner is free again"),
+            }
+            // Whatever failed meanwhile failed because of that program.
+            s.errors.clear();
+        }
+        s.holder = holder;
+        if s.holder.is_some() || !scanner_here || before != after {
+            s.scanner_ready = false;
+        }
+        before != after || cleared || taken
     });
     if changed {
         bump();
@@ -154,10 +185,11 @@ pub fn version() -> u64 {
 }
 
 /// USB devices that match the catalog, with whether the OS has a driver bound to them.
-fn discover() -> Vec<Seen> {
+/// With how many cameras the computer has, when known.
+fn discover() -> (Vec<Seen>, Option<usize>) {
     use nusb::MaybeFuture;
     let Ok(list) = nusb::list_devices().wait() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let matched: Vec<(nusb::DeviceInfo, &'static Model)> = list
         .filter_map(|info| catalog::by_usb(info.vendor_id(), info.product_id()).map(|m| (info, m)))
@@ -168,7 +200,8 @@ fn discover() -> Vec<Seen> {
     } else {
         camera_names()
     };
-    matched
+    let count = cameras.as_ref().map(Vec::len);
+    let seen = matched
         .into_iter()
         .map(|(info, model)| {
             let key = info
@@ -183,7 +216,8 @@ fn discover() -> Vec<Seen> {
                 driver_ok,
             }
         })
-        .collect()
+        .collect();
+    (seen, count)
 }
 
 /// For a camera-class device: is it among the cameras the OS offers? Elsewhere: is any driver bound?
@@ -225,7 +259,15 @@ pub fn list() -> Vec<DeviceView> {
                     .seen
                     .iter()
                     .find(|d| d.model.id == r.model && d.key == r.key);
-                let error = s.errors.get(&r.uid).map(|(e, _)| e.clone());
+                let busy_with = s
+                    .holder
+                    .clone()
+                    .filter(|_| r.model != catalog::FAKE_SCANNER.id)
+                    .filter(|_| model.kind == catalog::kind::DOCUMENT_SCANNER && seen.is_some());
+                let error = busy_with
+                    .as_ref()
+                    .map(|p| format!("busy: held by {p}"))
+                    .or_else(|| s.errors.get(&r.uid).map(|(e, _)| e.clone()));
                 let status = match seen {
                     None => Status::Disconnected,
                     Some(d) if !d.driver_ok => Status::NeedsDriver,
@@ -239,6 +281,9 @@ pub fn list() -> Vec<DeviceView> {
                     name: r.name.clone(),
                     status,
                     error,
+                    busy_with,
+                    ready: status == Status::Connected
+                        && (model.kind != catalog::kind::DOCUMENT_SCANNER || s.scanner_ready),
                     paired: true,
                     download: model.download(),
                     key: r.key.clone(),
@@ -263,6 +308,8 @@ pub fn list() -> Vec<DeviceView> {
                     Status::NeedsDriver
                 },
                 error: None,
+                busy_with: None,
+                ready: false,
                 paired: false,
                 download: d.model.download(),
                 key: d.key.clone(),
@@ -270,6 +317,43 @@ pub fn list() -> Vec<DeviceView> {
         }
         out
     })
+}
+
+/// The camera thread tells how the scanner's last check or scan went.
+pub fn set_scanner_ready(ready: bool) {
+    let changed = with(|s| std::mem::replace(&mut s.scanner_ready, ready) != ready);
+    if changed {
+        tracing::info!(ready, "scanner readiness");
+        bump();
+    }
+}
+
+/// The paired scanner that is plugged in and free but not proven to work yet.
+pub fn scanner_to_check() -> Option<DeviceView> {
+    report().into_iter().find(|d| {
+        d.kind == catalog::kind::DOCUMENT_SCANNER
+            && !d.ready
+            && d.busy_with.is_none()
+            && matches!(d.status, Status::Connected | Status::Error)
+    })
+}
+
+/// True when a real scanner added on this computer is plugged in.
+pub fn scanner_paired() -> bool {
+    with(|s| {
+        s.seen.iter().any(|d| {
+            d.model.kind == catalog::kind::DOCUMENT_SCANNER
+                && d.model.id != catalog::FAKE_SCANNER.id
+                && s.remembered
+                    .iter()
+                    .any(|r| r.model == d.model.id && r.key == d.key)
+        })
+    })
+}
+
+/// True while another program holds the scanner.
+pub fn scanner_held() -> bool {
+    with(|s| s.holder.is_some())
 }
 
 /// What the server keeps: the paired devices only.
