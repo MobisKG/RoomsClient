@@ -1,4 +1,4 @@
-//! Every log line, in detail, also goes to the server (agent_logs), so a fault at a hotel's desk can be read
+//! Every log line, in detail, also goes to the server, so a fault at a hotel's desk can be read
 //! there without reaching the computer. Lines wait in a bounded buffer; the oldest go first if the server is away.
 use std::collections::VecDeque;
 use std::fmt::Write as _;

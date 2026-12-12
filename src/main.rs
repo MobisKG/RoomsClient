@@ -6,10 +6,11 @@ mod capture;
 mod config;
 mod desktop;
 mod devices;
+mod holder;
 mod imaging;
 mod ipc;
 mod link;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod plustek;
 mod queue;
 mod remote_log;

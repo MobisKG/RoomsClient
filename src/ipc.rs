@@ -38,6 +38,10 @@ pub struct Device {
     pub name: String,
     pub status: Status,
     pub error: Option<String>,
+    #[serde(default)]
+    pub busy_with: Option<String>,
+    #[serde(default)]
+    pub ready: bool,
     pub paired: bool,
     pub download: Option<String>,
     pub key: String,

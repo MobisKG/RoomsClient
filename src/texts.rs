@@ -54,10 +54,21 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Азырынча түзмөк жок. Сканерди же башка түзмөктү USB кабели менен туташтырыңыз.",
             "No devices yet. Plug in the scanner or another device by USB.",
         ),
-        "st_connected" => ("подключено", "туташкан", "connected"),
         "st_disconnected" => ("отключено", "өчүк", "disconnected"),
         "st_needs_driver" => ("нужен драйвер", "драйвер керек", "driver needed"),
         "st_error" => ("ошибка", "ката", "error"),
+        "st_checking" => ("проверяется…", "текшерилүүдө…", "checking…"),
+        "st_ready" => ("готов к работе", "иштөөгө даяр", "ready"),
+        "st_busy" => (
+            "занят другой программой",
+            "башка программа ээлеп турат",
+            "in use by another program",
+        ),
+        "busy_with" => (
+            "Сканер занят программой «{app}». Закройте её, в том числе значок у часов, и сканер заработает.",
+            "Сканерди «{app}» программасы ээлеп турат. Аны, сааттын жанындагы белгисин да жабыңыз, ошондо сканер иштейт.",
+            "The scanner is in use by {app}. Close it, including its icon by the clock, and the scanner will work.",
+        ),
         "st_found" => (
             "найдено, не подключено",
             "табылды, туташкан эмес",

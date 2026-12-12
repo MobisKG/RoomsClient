@@ -13,6 +13,9 @@ pub fn capture_still(
     src.lamp(true);
     let r = frames_averaged(src, cfg);
     src.lamp(false);
+    if r.is_ok() {
+        src.done();
+    }
     r
 }
 

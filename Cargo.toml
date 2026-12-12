@@ -1,6 +1,6 @@
 [package]
 name = "rooms-client"
-version = "0.3.4"
+version = "0.3.6"
 edition = "2024"
 
 [[bin]]
@@ -36,8 +36,9 @@ tray-icon = "0.28.0"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_MediaFoundation", "Win32_Media_KernelStreaming"] }
 windows-core = "0.62"
+winreg = "0.56.0"
 
 [build-dependencies]
 winresource = "0.1.34"
