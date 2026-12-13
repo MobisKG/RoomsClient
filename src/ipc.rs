@@ -20,6 +20,8 @@ pub enum View {
     Qr {
         qr: String,
         code: String,
+        #[serde(default)]
+        link: Option<String>,
     },
     NoServer {
         error: String,

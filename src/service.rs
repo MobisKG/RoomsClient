@@ -87,6 +87,7 @@ fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
         set_view(View::Qr {
             qr: offer.qr.clone(),
             code: offer.code.clone(),
+            link: offer.link.clone().filter(|l| web_link(l)),
         });
         let paired = loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -127,6 +128,11 @@ fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
         property: property_title(&state),
         computer: state.name,
     });
+}
+
+/// The system opens whatever it is given, so only a web address gets to the window.
+fn web_link(link: &str) -> bool {
+    link.starts_with("https://") || link.starts_with("http://")
 }
 
 fn property_title(state: &AgentState) -> String {

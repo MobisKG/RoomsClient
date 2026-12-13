@@ -27,9 +27,14 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Open the Rooms app on your phone: Menu › Scan a QR code, and point the camera at the code.",
         ),
         "joins" => (
-            "Сканер привяжется к объекту, в котором вы сейчас работаете в приложении.",
-            "Сканер тиркемеде азыр иштеп жаткан объектиңизге туташат.",
-            "The scanner joins the property you are working in on the phone.",
+            "Сканер привяжется к объекту, который сейчас выбран в приложении или в кабинете.",
+            "Сканер тиркемеде же кабинетте азыр тандалган объектке туташат.",
+            "The scanner joins the property selected in the app or in the cabinet.",
+        ),
+        "pair_in_browser" => (
+            "Или привязать в браузере на этом компьютере",
+            "Же ушул компьютердин браузеринде туташтыруу",
+            "Or pair in the browser on this computer",
         ),
         "code" => ("Код", "Код", "Code"),
         "starting" => ("Подключение…", "Туташуу…", "Connecting…"),
