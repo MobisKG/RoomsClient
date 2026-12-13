@@ -199,6 +199,9 @@ pub struct PairingOffer {
     pub pairing_id: u64,
     pub code: String,
     pub qr: String,
+    /// The page that pairs from a browser on this computer; the server may not offer one.
+    #[serde(default)]
+    pub link: Option<String>,
     pub poll_secret: String,
 }
 

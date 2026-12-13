@@ -192,7 +192,7 @@ impl eframe::App for Window {
                         }
                     });
                 }
-                View::Qr { qr, code } => {
+                View::Qr { qr, code, link } => {
                     ui.vertical_centered(|ui| {
                         qr_image(ui, qr, 260.0);
                         ui.add_space(10.0);
@@ -203,7 +203,11 @@ impl eframe::App for Window {
                         );
                         ui.add_space(10.0);
                         ui.label(t(l, "scan_qr"));
-                        ui.add_space(4.0);
+                        if let Some(link) = link {
+                            ui.add_space(6.0);
+                            ui.hyperlink_to(t(l, "pair_in_browser"), link);
+                        }
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(t(l, "joins")).weak());
                     });
                 }
