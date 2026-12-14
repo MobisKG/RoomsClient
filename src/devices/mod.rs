@@ -461,6 +461,13 @@ pub fn forget(uid: &str) {
     bump();
 }
 
+/// Leaves an empty list, not a missing one: without a list `start` would add the scanner by itself.
+pub fn forget_all() {
+    with(|s| s.remembered.clear());
+    save(&[]);
+    bump();
+}
+
 fn save(list: &[Remembered]) {
     if let Some(file) = FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && let Err(e) = registry::save(file, list)

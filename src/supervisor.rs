@@ -18,7 +18,8 @@ const SUPERVISED: &str = "ROOMSCLIENT_SUPERVISED";
 pub const LAST_EXIT: &str = "ROOMSCLIENT_LAST_EXIT";
 
 /// Long enough for an uninstaller that stops every copy to reach this one too.
-const PAUSE: Duration = Duration::from_secs(3);
+/// Also for the old window to notice the service is gone and close: up to four seconds on Windows.
+const PAUSE: Duration = Duration::from_secs(6);
 const LONG_PAUSE: Duration = Duration::from_secs(5 * 60);
 const WINDOW: Duration = Duration::from_secs(10 * 60);
 const TOO_MANY: usize = 5;
@@ -129,6 +130,11 @@ fn relaunch(args: &[OsString], show: bool) -> std::io::Error {
 pub fn restart(reason: &str, show_window: bool) {
     tracing::info!(reason, "restarting");
     crate::agent::stop_camera();
+    crate::updater::uncount_start();
+    start_over(show_window);
+}
+
+fn start_over(show_window: bool) {
     crate::service::close_window();
     if std::env::var_os(SUPERVISED).is_some() {
         leave(if show_window {
@@ -155,7 +161,8 @@ pub fn fail(reason: &str) {
         leave(CRASHED);
     }
     std::thread::sleep(Duration::from_secs(30));
-    restart(reason, false);
+    crate::agent::stop_camera();
+    start_over(false);
 }
 
 fn leave(code: i32) -> ! {

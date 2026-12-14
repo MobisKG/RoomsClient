@@ -24,8 +24,6 @@ fn send(request: Request) {
 }
 
 pub fn run() -> anyhow::Result<()> {
-    #[cfg(windows)]
-    software_rendering();
     let snap: Arc<Mutex<Option<Arc<Snapshot>>>> = Arc::new(Mutex::new(None));
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     std::thread::Builder::new().name("poll".into()).spawn({
@@ -67,7 +65,8 @@ pub fn run() -> anyhow::Result<()> {
     let icon: &[u8] = include_bytes!("../assets/icon-win.png");
     let img = image::load_from_memory(icon)?.to_rgba8();
     let (w, h) = img.dimensions();
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         renderer: if cfg!(windows) {
             eframe::Renderer::Wgpu
         } else {
@@ -84,6 +83,8 @@ pub fn run() -> anyhow::Result<()> {
             }),
         ..Default::default()
     };
+    #[cfg(windows)]
+    software_rendering(&mut options);
     let lang = texts::lang();
     eframe::run_native(
         "RoomsClient",
@@ -109,14 +110,29 @@ pub fn run() -> anyhow::Result<()> {
 /// draws never reach that screen and the window stays white. Windows' own software renderer always does,
 /// and this small window costs it next to nothing. Set WGPU_ADAPTER_NAME to pick another adapter.
 #[cfg(windows)]
-fn software_rendering() {
-    if std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
-        // SAFETY: before this process starts its own threads; the log writer thread never reads the environment.
-        unsafe {
-            std::env::set_var("WGPU_BACKEND", "dx12");
-            std::env::set_var("WGPU_ADAPTER_NAME", "Microsoft Basic Render Driver");
+fn software_rendering(options: &mut eframe::NativeOptions) {
+    use eframe::{egui_wgpu::WgpuSetup, wgpu};
+    let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup else {
+        return;
+    };
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    let wanted = std::env::var("WGPU_ADAPTER_NAME").ok();
+    setup.native_adapter_selector = Some(Arc::new(move |adapters, _| {
+        let fits = |a: &&wgpu::Adapter| {
+            let info = a.get_info();
+            match &wanted {
+                Some(name) => info.name.to_lowercase().contains(&name.to_lowercase()),
+                None => info.device_type == wgpu::DeviceType::Cpu,
+            }
+        };
+        let chosen = adapters.iter().find(fits).or_else(|| adapters.first());
+        if let Some(a) = chosen {
+            tracing::info!(adapter = %a.get_info().name, "drawing the window");
         }
-    }
+        chosen
+            .cloned()
+            .ok_or_else(|| "no DirectX 12 adapter".into())
+    }));
 }
 
 struct Window {
@@ -315,7 +331,9 @@ impl Window {
                 ui.end_row();
                 if let Some(s) = &snap.last_scan {
                     ui.label(egui::RichText::new(t(l, "last_scan")).weak());
-                    let at = s.at.with_timezone(&chrono::Local).format("%H:%M");
+                    let at = s.at.with_timezone(&chrono::Local);
+                    let today = at.date_naive() == chrono::Local::now().date_naive();
+                    let at = at.format(if today { "%H:%M" } else { "%d.%m %H:%M" });
                     let how = match s.state {
                         ScanState::Waiting => "scan_waiting",
                         ScanState::Sent => "scan_sent",
@@ -329,7 +347,8 @@ impl Window {
                     ui.end_row();
                 }
             });
-        if let Some(e) = snap.last_scan.as_ref().and_then(|s| s.error.as_ref()) {
+        let error = snap.last_scan.as_ref().and_then(|s| s.error.as_ref());
+        if let Some(e) = error {
             ui.label(egui::RichText::new(t(l, crate::capture::advice(e))).color(RED))
                 .on_hover_text(e);
         }
@@ -337,6 +356,18 @@ impl Window {
             ui.label(egui::RichText::new(t(l, "clock_off")).color(RED));
         }
         ui.add_space(16.0);
+        let scanner = |d: &&Device| d.kind == crate::devices::catalog::kind::DOCUMENT_SCANNER;
+        let mut scanners = snap.devices.iter().filter(scanner).peekable();
+        if scanners.peek().is_some()
+            && scanners.all(|d| !d.paired && d.status != Status::NeedsDriver)
+        {
+            ui.label(
+                egui::RichText::new(t(l, "add_scanner"))
+                    .color(ACCENT)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+        }
         self.devices(ui, &snap.devices);
         ui.add_space(16.0);
         if self.confirm {
@@ -418,7 +449,14 @@ impl Window {
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&d.name).strong());
                                 let kind = t(l, &format!("kind_{}", d.kind));
-                                let status = ui.label(format!("{kind} · {text}"));
+                                // The question's buttons need the room.
+                                let asking = self.forgetting.as_deref() == Some(d.uid.as_str());
+                                let line = if asking {
+                                    kind.into()
+                                } else {
+                                    format!("{kind} · {text}")
+                                };
+                                let status = ui.label(line);
                                 if let Some(e) = &d.error {
                                     status.on_hover_text(e);
                                 }
@@ -458,6 +496,12 @@ impl Window {
                         });
                         if self.forgetting.as_deref() == Some(d.uid.as_str()) {
                             ui.label(egui::RichText::new(t(l, "forget_ask")).small());
+                            if cfg!(windows)
+                                && d.kind == crate::devices::catalog::kind::DOCUMENT_SCANNER
+                                && d.status != Status::Disconnected
+                            {
+                                ui.label(egui::RichText::new(t(l, "forget_restart")).small());
+                            }
                         }
                         if let Some(app) = &d.busy_with {
                             ui.label(

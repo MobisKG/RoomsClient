@@ -99,7 +99,7 @@ pub fn lamp(id: &str, on: bool) -> anyhow::Result<()> {
     }
     let h = Handle::open(id)?;
     if on {
-        h.update(GPIO_REG, |v| v & !GPIO_OTHER_LAMP)?;
+        h.update(GPIO_REG, |v| v & !(GPIO_OTHER_LAMP | GPIO_BUZZER))?;
         h.update(LAMP_REG, |v| (v | LAMP_WHITE) & !LAMP_OTHER)
     } else {
         h.update(LAMP_REG, |v| v & !LAMP_WHITE)
@@ -109,9 +109,11 @@ pub fn lamp(id: &str, on: bool) -> anyhow::Result<()> {
 /// The scanner's own "done" beep, as long as Plustek's software sounds it (Camera.ini, BuzzerDelay).
 pub fn beep(id: &str) -> anyhow::Result<()> {
     let h = Handle::open(id)?;
-    h.update(GPIO_REG, |v| v | GPIO_BUZZER)?;
+    let on = h.update(GPIO_REG, |v| v | GPIO_BUZZER);
     std::thread::sleep(Duration::from_millis(300));
-    h.update(GPIO_REG, |v| v & !GPIO_BUZZER)
+    // Also after a failed "on", which may still have got through; the bus now and then misses a request.
+    let off = || h.update(GPIO_REG, |v| v & !GPIO_BUZZER);
+    off().or_else(|_| off()).or_else(|_| off()).and(on)
 }
 
 /// Whether the lamp can be reached; nothing is switched.

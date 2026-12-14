@@ -122,6 +122,7 @@ fn main() {
     let _guard = init_logging(log, remote);
     supervisor::log_panics();
     let service = matches!(cli.command, Some(Command::Service));
+    let window = matches!(cli.command, Some(Command::Window));
     if let Err(e) = run(cli, &start_dir) {
         tracing::error!("{e:#}");
         eprintln!("error: {e:#}");
@@ -134,6 +135,9 @@ fn main() {
             let l = texts::lang();
             desktop::alert(&format!("{}\n\n{e:#}", texts::t(l, "fatal")));
             std::process::exit(supervisor::FATAL);
+        }
+        if window {
+            desktop::alert(&format!("{}\n\n{e:#}", texts::t(texts::lang(), "fatal")));
         }
         std::process::exit(1);
     }
@@ -340,7 +344,7 @@ fn diagnose(cfg: &Config, fake: Option<&Path>, out: &Path) -> anyhow::Result<()>
             }
         }
     }
-    println!("== test frame");
+    println!("== test frame: take any document off the glass first, the picture is saved");
     let started = Instant::now();
     let mut src = open_source(&cfg.camera, fake)?;
     println!("source: {}", src.describe());
@@ -390,6 +394,7 @@ fn scan(
         "scan saved"
     );
     println!("{}", path.display());
+    println!("this picture may show a document: delete it when done");
     Ok(())
 }
 
@@ -429,7 +434,7 @@ fn record(
         }
     }
     std::fs::write(dir.join("frames.csv"), log)?;
-    println!("recorded {n} frames");
+    println!("recorded {n} frames; they may show a document: delete them when done");
     Ok(())
 }
 
@@ -459,7 +464,9 @@ fn run_agent(cfg: &'static Config, fake_camera: Option<PathBuf>) -> anyhow::Resu
         anyhow::bail!("RoomsClient is already running on this computer");
     };
     updater::startup();
-    let Some(state) = api::AgentState::load(&cfg.server.state_file)?.filter(|s| s.confirmed) else {
+    let Some(state) =
+        api::AgentState::load(&cfg.server.state_file)?.filter(|s| s.confirmed && !s.leaving)
+    else {
         anyhow::bail!(
             "not paired yet: run `RoomsClient pair <code>` with the code from the cabinet ({} missing)",
             cfg.server.state_file.display()

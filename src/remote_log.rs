@@ -30,7 +30,7 @@ pub fn filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::try_from_env("RUST_LOG_REMOTE").unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(
             "debug,RoomsClient=trace,nokhwa=trace,nokhwa_bindings_windows=trace,nokhwa_bindings_macos=trace,\
-             nusb=info,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn,tungstenite=warn,\
+             nusb=info,self_update=warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn,tungstenite=warn,\
              wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,winit=warn,eframe=info,egui=warn,egui_wgpu=info,egui_winit=warn,tray_icon=info,tao=warn",
         )
     })

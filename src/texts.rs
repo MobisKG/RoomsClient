@@ -79,12 +79,22 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "табылды, кошулган эмес",
             "found, not added",
         ),
+        "add_scanner" => (
+            "Остался один шаг: нажмите «Добавить» рядом со сканером. До этого он не сканирует.",
+            "Бир кадам калды: сканердин жанындагы «Кошуу» баскычын басыңыз. Ага чейин ал скандабайт.",
+            "One step left: press “Add” next to the scanner. Until then it does not scan.",
+        ),
         "pair_device" => ("Добавить", "Кошуу", "Add"),
         "forget" => ("Забыть", "Унутуу", "Forget"),
         "forget_ask" => (
             "Забыть устройство? Его придётся добавить заново.",
             "Түзмөктү унутасызбы? Аны кайра кошуу керек болот.",
             "Forget the device? It will have to be added again.",
+        ),
+        "forget_restart" => (
+            "Программа перезапустится, окно откроется снова.",
+            "Программа кайра иштетилет, терезе кайра ачылат.",
+            "The program will restart and this window will open again.",
         ),
         "download_driver" => ("Скачать драйвер", "Драйверди жүктөө", "Download driver"),
         "no_driver_link" => (
@@ -119,9 +129,9 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "Pair this scanner with the property?",
         ),
         "confirm_why" => (
-            "Код отсканировали с телефона. Сканы паспортов будут уходить в этот объект. Если название чужое, нажмите «Нет».",
-            "Код телефондон скандалды. Паспорттун скандары ушул объектке жөнөтүлөт. Аталышы бөтөн болсо, «Жок» баскычын басыңыз.",
-            "Someone scanned the code with a phone. Passport scans will go to this property. If it is not yours, press No.",
+            "Привязку подтвердили по коду с этого экрана. Сканы паспортов будут уходить в этот объект. Если название чужое, нажмите «Нет».",
+            "Туташтыруу ушул экрандагы код менен ырасталды. Паспорттун скандары ушул объектке жөнөтүлөт. Аталышы бөтөн болсо, «Жок» баскычын басыңыз.",
+            "Someone confirmed the pairing with the code on this screen. Passport scans will go to this property. If it is not yours, press No.",
         ),
         "confirm_yes" => ("Да, привязать", "Ооба, туташтыруу", "Yes, pair"),
         "confirm_no" => ("Нет", "Жок", "No"),
@@ -143,7 +153,11 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             "сервер кабыл алган жок, кайра скандаңыз",
             "refused by the server, scan again",
         ),
-        "scan_failed" => ("не получился", "ишке ашкан жок", "failed"),
+        "scan_failed" => (
+            "не получился, отсканируйте ещё раз",
+            "ишке ашкан жок, кайра скандаңыз",
+            "failed, scan again",
+        ),
         "err_busy" => (
             "Сканер занят другой программой. Закройте её, в том числе значок у часов.",
             "Сканерди башка программа ээлеп турат. Аны, сааттын жанындагы белгисин да жабыңыз.",

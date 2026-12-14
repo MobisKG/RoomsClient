@@ -10,6 +10,7 @@ average_frames = 3
 manual_exposure = false
 lid_scan = true           # scan by itself when a page covers the glass (Plustek)
 beep = true               # sound the scanner's buzzer after a scan
+# These three work only with manual_exposure = true; the X50 does not support exposure and gain.
 # exposure = -6
 # gain = 0
 # white_balance = 4600

@@ -24,6 +24,9 @@ pub struct LastScan {
     pub state: ScanState,
     #[serde(default)]
     pub error: Option<String>,
+    /// `devices::hardware()` when the scan ended: it has grown since if the scanner was plugged in again.
+    #[serde(skip)]
+    pub hardware: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
