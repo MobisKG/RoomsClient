@@ -269,7 +269,8 @@ struct Trial {
 
 /// Starts a new version gets to live through `PROVEN`; after that the previous one comes back.
 const STARTS: u32 = 3;
-const PROVEN: Duration = Duration::from_secs(60);
+/// Longer than a hanging camera takes to bring the service down.
+const PROVEN: Duration = Duration::from_secs(180);
 
 fn trial_file() -> PathBuf {
     crate::desktop::home().join("update-trial.json")
@@ -286,6 +287,10 @@ fn write_trial(t: &Trial) -> anyhow::Result<()> {
 }
 
 fn install(version: &str) -> anyhow::Result<()> {
+    // Already installed by another process: its trial record must stay.
+    if !staged_exe().is_file() {
+        anyhow::bail!("nothing is unpacked to install");
+    }
     write_trial(&Trial {
         version: version.into(),
         starts: 0,
@@ -312,6 +317,21 @@ pub fn failed_start() -> bool {
         startup();
     }
     on_trial
+}
+
+/// The service ends because someone asked it to: that says nothing against a version on trial.
+pub fn uncount_start() {
+    let Some(mut trial) = std::fs::read(trial_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Trial>(&b).ok())
+        .filter(|t| t.version == env!("CARGO_PKG_VERSION") && t.starts > 0)
+    else {
+        return;
+    };
+    trial.starts -= 1;
+    if let Err(e) = write_trial(&trial) {
+        tracing::warn!("cannot correct the starts of the new version: {e:#}");
+    }
 }
 
 /// Called by every start of the service: confirms an update that works, undoes one that keeps failing.
@@ -381,7 +401,10 @@ pub fn install_latest() -> anyhow::Result<Option<String>> {
     let Some(version) = newer(&http)? else {
         return Ok(None);
     };
-    if !prepare(&http, &version)? {
+    let prepared = prepare(&http, &version);
+    // Neither an endless "downloading" after a failure nor a second install of what goes in below.
+    set(Status::Idle);
+    if !prepared? {
         anyhow::bail!("v{version} has no build for this platform yet");
     }
     install(&version)?;

@@ -47,8 +47,8 @@ fn camera() -> std::sync::MutexGuard<'static, CameraWork> {
 /// Before the process ends: lets a scan under way finish, so no page is lost and the lamp goes off.
 pub fn stop_camera() {
     camera().stopping = true;
-    let until = Instant::now() + HUNG;
-    while camera().since.is_some() && Instant::now() < until {
+    // Counted from the start of the work: a camera known to hang is not waited for a second time.
+    while camera().since.is_some_and(|at| at.elapsed() < HUNG) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -267,6 +267,7 @@ impl Agent {
                         scan_id: String::new(),
                         state: ScanState::Failed,
                         error: Some(e.clone()),
+                        hardware: crate::devices::hardware(),
                     })
                 });
             }
@@ -278,8 +279,12 @@ impl Agent {
     fn watch_camera(&self) {
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            let since = camera().since;
-            if since.is_some_and(|at| at.elapsed() > HUNG) {
+            // A process on its way out ends by itself: failing here would bring the program back instead.
+            let hangs = {
+                let work = camera();
+                !work.stopping && work.since.is_some_and(|at| at.elapsed() > HUNG)
+            };
+            if hangs {
                 supervisor::fail("the scanner's camera hangs");
             }
         }
@@ -292,6 +297,7 @@ impl Agent {
         fake: Option<&std::path::Path>,
     ) -> Result<String, String> {
         let scan = req.trigger != CHECK;
+        let reused = source.is_some();
         if scan && self.queue.is_full() {
             // Before the lamp: the person must not think the page was taken.
             return Err("cannot save the scan: upload queue is full".into());
@@ -326,6 +332,11 @@ impl Agent {
                 .map_err(ScanError::Camera)
         };
         let camera_works = !matches!(outcome, Err(ScanError::Camera(_)));
+        if reused && !camera_works {
+            tracing::warn!("the camera left open does not work, opening it anew");
+            *source = None;
+            return self.serve_camera(source, req, fake);
+        }
         let may_stay = src.may_stay_open();
         crate::devices::set_scanner_ready(camera_works);
         if !camera_works || !may_stay {
@@ -515,6 +526,7 @@ impl Agent {
                 scan_id: pending.scan_id.clone(),
                 state: ScanState::Waiting,
                 error: None,
+                hardware: crate::devices::hardware(),
             });
         });
         tracing::info!(scan_id = %pending.scan_id, trigger, "scan queued");
@@ -588,6 +600,12 @@ impl Agent {
             }
             seen.push_back(cmd.id);
 
+            // The computer's clock may just have been set right: the heartbeat brings the server's time again.
+            if cmd.expires_at <= link::now()
+                && let Ok(more) = self.api.heartbeat(&self.status())
+            {
+                self.deliver(more);
+            }
             if cmd.expires_at <= link::now() {
                 tracing::warn!(id = cmd.id, name = %cmd.name, "command expired, skipped");
                 self.report(
@@ -746,15 +764,22 @@ impl Agent {
                     pause = Duration::from_secs(300);
                 }
                 Err(e) => {
-                    link::server(link::Server::Offline(e.to_string()));
                     tracing::warn!("command stream dropped: {e}");
+                    match self.api.commands() {
+                        // Only the stream is down: the commands still come, every few seconds.
+                        Ok(commands) => {
+                            self.online();
+                            self.deliver(commands);
+                        }
+                        Err(_) => _ = link::server(link::Server::Offline(e.to_string())),
+                    }
                     // A stream that had been working for a while is not a server that does not answer.
                     let before = if started.elapsed() > Duration::from_secs(60) {
                         Duration::from_secs(1)
                     } else {
                         pause
                     };
-                    pause = (before * 2).min(Duration::from_secs(60));
+                    pause = (before * 2).min(Duration::from_secs(15));
                 }
             }
             std::thread::sleep(pause);

@@ -41,7 +41,7 @@ pub fn run(cfg: &'static Config, fake_camera: Option<PathBuf>) -> anyhow::Result
 
     link::on_revoked(show_window);
     let state = AgentState::load(&cfg.server.state_file);
-    let paired = matches!(&state, Ok(Some(s)) if s.confirmed);
+    let paired = matches!(&state, Ok(Some(s)) if s.confirmed && !s.leaving);
     if matches!(state, Ok(None))
         && let Ok(queue) = Queue::open(&cfg.server.queue_dir, cfg.server.max_queue)
     {
@@ -60,10 +60,28 @@ pub fn run(cfg: &'static Config, fake_camera: Option<PathBuf>) -> anyhow::Result
     tray::run(texts::lang())
 }
 
+/// Nobody uploads without a pairing, so nobody else drops the passports that waited too long.
+fn drop_old_scans(cfg: &Config) {
+    let Ok(queue) = Queue::open(&cfg.server.queue_dir, cfg.server.max_queue) else {
+        return;
+    };
+    let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
+    for old in queue.all().iter().filter(|p| p.taken_at < week_ago) {
+        queue.remove(old);
+    }
+}
+
 /// Pairs by QR when there is no identity yet, then runs the agent for good.
 fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
     let state = loop {
         match AgentState::load(&cfg.server.state_file) {
+            // The program was closed or updated in the middle of signing out.
+            Ok(Some(state)) if state.leaving => {
+                set_view(View::SigningOut);
+                if leave(cfg, state) {
+                    continue;
+                }
+            }
             Ok(Some(state)) if state.confirmed => break state,
             // Also after a restart in the middle of the question.
             Ok(Some(state)) => match confirm(cfg, state) {
@@ -73,6 +91,7 @@ fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
             Ok(None) => {}
             Err(e) => tracing::error!("agent state unreadable, pairing anew: {e:#}"),
         }
+        drop_old_scans(cfg);
         let offer = match api::start_pairing(&cfg.server.url) {
             Ok(o) => o,
             Err(e) => {
@@ -84,18 +103,36 @@ fn controller(cfg: &'static Config, fake_camera: Option<PathBuf>) {
                 continue;
             }
         };
-        set_view(View::Qr {
+        let qr = View::Qr {
             qr: offer.qr.clone(),
             code: offer.code.clone(),
             link: offer.link.clone().filter(|l| web_link(l)),
-        });
+        };
+        set_view(qr.clone());
+        let mut failures = 0;
         let paired = loop {
             std::thread::sleep(Duration::from_secs(2));
             match api::poll_pairing(&cfg.server.url, &offer) {
-                Ok(PairingState::Pending) => {}
+                Ok(PairingState::Pending) => {
+                    failures = 0;
+                    set_view(qr.clone());
+                }
                 Ok(PairingState::Expired) => break None,
                 Ok(PairingState::Paired(state)) => break Some(state),
-                Err(e) => tracing::warn!("pairing poll failed: {e}"),
+                // The server is there and the code still works.
+                Err(api::ApiError::Busy(wait)) => {
+                    std::thread::sleep(wait.min(Duration::from_secs(15)));
+                }
+                // Scanning a code the server cannot be asked about leads nowhere, but one failure may be a blink.
+                Err(e) => {
+                    tracing::warn!("pairing poll failed: {e}");
+                    failures += 1;
+                    if failures >= 3 {
+                        set_view(View::NoServer {
+                            error: e.to_string(),
+                        });
+                    }
+                }
             }
         };
         if let Some(state) = paired {
@@ -158,9 +195,16 @@ fn confirm(cfg: &Config, mut state: AgentState) -> Option<AgentState> {
     set_view(View::Starting);
     if yes {
         state.confirmed = true;
-        if let Err(e) = state.save(&cfg.server.state_file) {
+        // Not "paired" until it is on disk: after a restart nobody would remember it. The token exists only here,
+        // so it is kept and saved as soon as the disk allows.
+        while let Err(e) = state.save(&cfg.server.state_file) {
             tracing::error!("cannot save agent state: {e:#}");
+            set_view(View::Broken {
+                error: format!("{e:#}"),
+            });
+            std::thread::sleep(Duration::from_secs(5));
         }
+        set_view(View::Starting);
         return Some(state);
     }
     tracing::warn!(
@@ -176,8 +220,33 @@ fn confirm(cfg: &Config, mut state: AgentState) -> Option<AgentState> {
     None
 }
 
+/// Whether the advice about a failed scan has served its time. The readiness check does not try the lamp, the queue
+/// or the disk, so a working scanner alone says nothing about those.
+fn old_news(advice: &str, age: chrono::Duration, works: bool, replugged: bool) -> bool {
+    match advice {
+        "err_queue" | "err_disk" => false,
+        "err_lamp" => works && replugged,
+        _ => works && (replugged || age > chrono::Duration::minutes(10)),
+    }
+}
+
 fn snapshot() -> Snapshot {
-    let l = link::get();
+    let mut l = link::get();
+    if let Some(s) = l.last_scan.as_mut()
+        && let Some(e) = &s.error
+    {
+        let works = crate::devices::list().iter().any(|d| d.paired && d.ready);
+        let replugged = crate::devices::hardware() > s.hardware;
+        // Both times are the server's: the window has only this computer's clock, which may be wrong.
+        if old_news(
+            crate::capture::advice(e),
+            link::now() - s.at,
+            works,
+            replugged,
+        ) {
+            s.error = None;
+        }
+    }
     Snapshot {
         view: VIEW.lock().map(|v| v.clone()).unwrap_or_default(),
         server: match l.server {
@@ -224,7 +293,12 @@ fn handle(request: Request) -> serde_json::Value {
             ok
         }
         Request::Forget { uid } => {
+            let in_use = crate::devices::scanner_paired();
             crate::devices::forget(&uid);
+            // Windows lets go of the scanner's camera only when the process ends.
+            if cfg!(windows) && in_use && !crate::devices::scanner_paired() {
+                std::thread::spawn(|| crate::supervisor::restart("scanner forgotten", true));
+            }
             ok
         }
         Request::SignOut => {
@@ -262,15 +336,19 @@ fn sign_out(tell_server: bool) {
         return;
     };
     std::thread::spawn(move || {
-        if tell_server && let Ok(Some(state)) = AgentState::load(&cfg.server.state_file) {
-            let api = api::Api::new(&cfg.server.url, &state.token);
-            last_send(cfg, &api);
-            if let Err(e) = api.unpair() {
-                tracing::warn!("unpair failed, forgetting the token anyway: {e}");
+        let state = AgentState::load(&cfg.server.state_file).ok().flatten();
+        let state = state.filter(|_| tell_server).map(|mut s| {
+            s.leaving = true;
+            if let Err(e) = s.save(&cfg.server.state_file) {
+                tracing::warn!("an interrupted sign-out will not be finished: {e:#}");
             }
-        }
-        if let Err(e) = AgentState::forget(&cfg.server.state_file) {
-            tracing::error!("cannot remove agent state: {e}");
+            s
+        });
+        // No page may land in the queue after it was emptied.
+        crate::agent::stop_camera();
+        match state {
+            Some(state) => _ = leave(cfg, state),
+            None => _ = forget_hotel(cfg),
         }
         // A fresh process is the simplest way to stop every agent thread and show a new QR.
         crate::supervisor::restart("sign out", false);
@@ -278,19 +356,58 @@ fn sign_out(tell_server: bool) {
     });
 }
 
+/// Sends what is left, unpairs and forgets the hotel; false when its token could not be removed.
+fn leave(cfg: &Config, state: AgentState) -> bool {
+    let api = api::Api::new(&cfg.server.url, &state.token);
+    last_send(cfg, &api, state.property_id);
+    if let Err(e) = api.unpair() {
+        tracing::warn!("unpair failed, forgetting the token anyway: {e}");
+    }
+    forget_hotel(cfg)
+}
+
+fn forget_hotel(cfg: &Config) -> bool {
+    // The next hotel starts with its own list of devices.
+    crate::devices::forget_all();
+    let gone = AgentState::forget(&cfg.server.state_file);
+    if let Err(e) = &gone {
+        tracing::error!("cannot remove agent state: {e}");
+    }
+    gone.is_ok()
+}
+
 /// Passports still waiting belong to the hotel being left: sent now if the server takes them, deleted otherwise.
-fn last_send(cfg: &Config, api: &api::Api) {
+fn last_send(cfg: &Config, api: &api::Api, property_id: u64) {
     let Ok(queue) = Queue::open(&cfg.server.queue_dir, cfg.server.max_queue) else {
         return;
     };
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    for item in queue.all() {
-        if std::time::Instant::now() >= until
-            || crate::agent::send_queued(api, &queue, &item).is_err()
-        {
+    let ours = |p: &crate::queue::Pending| p.property_id.is_none_or(|id| id == property_id);
+    // Round after round while there is time: one failure says nothing about the next scan or the next try.
+    'rounds: while std::time::Instant::now() < until && queue.all().iter().any(ours) {
+        let mut pause = Duration::from_secs(1);
+        for item in queue.all().iter().filter(|p| ours(p)) {
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            match crate::agent::send_queued(api, &queue, item) {
+                Ok(()) => {
+                    queue.remove(item);
+                }
+                // The hotel dropped this computer: no scan will be taken any more.
+                Err(api::ApiError::Unauthorized) => break 'rounds,
+                Err(api::ApiError::Busy(wait)) => {
+                    pause = wait;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        // Asked to come back later than there is time for.
+        if std::time::Instant::now() + pause >= until {
             break;
         }
-        queue.remove(&item);
+        std::thread::sleep(pause);
     }
     let left = queue.len();
     if left > 0 {
@@ -303,7 +420,7 @@ fn last_send(cfg: &Config, api: &api::Api) {
 pub fn wipe(cfg: &Config) -> anyhow::Result<()> {
     if let Some(state) = AgentState::load(&cfg.server.state_file)? {
         let api = api::Api::new(&cfg.server.url, &state.token);
-        last_send(cfg, &api);
+        last_send(cfg, &api, state.property_id);
         if let Err(e) = api.unpair() {
             tracing::warn!("unpair failed: {e}");
         }
@@ -348,6 +465,9 @@ pub fn close_window() {
 
 fn quit() -> ! {
     close_window();
+    // A scan cut short would leave the scanner's lamp on.
+    crate::agent::stop_camera();
+    crate::updater::uncount_start();
     std::process::exit(0)
 }
 
@@ -458,5 +578,23 @@ mod tray {
         loop {
             std::thread::park();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::old_news;
+    use chrono::Duration;
+
+    #[test]
+    fn advice_stays_until_it_is_read_or_followed() {
+        let (now, later) = (Duration::seconds(5), Duration::minutes(11));
+        assert!(!old_news("err_silent", now, true, false));
+        assert!(old_news("err_silent", later, true, false));
+        assert!(old_news("err_silent", now, true, true));
+        assert!(!old_news("err_silent", later, false, true));
+        assert!(!old_news("err_lamp", later, true, false));
+        assert!(old_news("err_lamp", now, true, true));
+        assert!(!old_news("err_disk", later, true, true));
     }
 }

@@ -227,7 +227,9 @@ fn write_if_changed(path: &Path, text: &str) {
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(path, text));
     if let Err(e) = written {
-        tracing::warn!("cannot register autostart at {}: {e}", path.display());
+        // The log goes to the server, and the full path has the person's name in it.
+        let file = path.file_name().unwrap_or_default().display();
+        tracing::warn!("cannot register autostart in {file}: {e}");
     }
 }
 

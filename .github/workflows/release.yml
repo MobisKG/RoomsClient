@@ -92,16 +92,20 @@ jobs:
 
       - name: Install Linux build deps (v4l bindgen)
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Clippy
+        timeout-minutes: 30
         run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: Test
+        timeout-minutes: 30
         if: ${{ !matrix.cross }}
         run: cargo test --locked --target ${{ matrix.target }}
 
       - name: Build release binary
+        timeout-minutes: 45
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       # The updater makes this very check before it lets a new version in.
@@ -140,6 +144,7 @@ jobs:
       # The installer is what hotels download; the zip stays for the self-updater.
       - name: Build Windows installer
         if: runner.os == 'Windows'
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -193,9 +198,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.name }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          set -euo pipefail
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2> /dev/null || true)
+          if [[ "$draft" == false ]]; then
+            # What desks may be downloading right now stays: only missing files and the checksums go up.
+            # An upload cut short leaves a file that is not "uploaded": it is replaced.
+            ready=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              -q '.assets[] | select(.state == "uploaded") | .name')
+            while read -r f; do
+              [[ -z "$f" || "$f" == SHA256SUMS.txt ]] || rm -f -- "dist/$f"
+            done <<< "$ready"
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
             exit 0
+          fi
+          if [[ "$draft" == true ]]; then
+            # Left by a run cut short, nobody has seen it: its files may come from another commit.
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
           fi
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \

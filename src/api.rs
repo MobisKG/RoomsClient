@@ -15,6 +15,9 @@ pub struct AgentState {
     /// False while the person at this desk has not agreed to the property that scanned the QR.
     #[serde(default = "yes")]
     pub confirmed: bool,
+    /// Set when the person signs out, until the hotel is really left: an interrupted sign-out is finished later.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 fn yes() -> bool {
@@ -128,6 +131,8 @@ pub struct Api {
     http: reqwest::blocking::Client,
 }
 
+const STREAM_SILENCE: Duration = Duration::from_secs(45);
+
 fn user_agent() -> String {
     format!(
         "RoomsClient/{} ({})",
@@ -161,7 +166,10 @@ fn check(res: reqwest::blocking::Response) -> Result<reqwest::blocking::Response
             .unwrap_or(30u64);
         return Err(ApiError::Busy(Duration::from_secs(wait.clamp(1, 600))));
     }
-    let body: String = res.text().unwrap_or_default().chars().take(500).collect();
+    let body = res.text().unwrap_or_default();
+    let said = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let said = said.as_ref().and_then(|v| v["error"].as_str());
+    let body: String = said.unwrap_or(&body).chars().take(500).collect();
     if status.is_server_error() {
         return Err(ApiError::Temporary(format!("{status}: {body}")));
     }
@@ -190,6 +198,7 @@ pub fn pair(base: &str, code: &str) -> Result<AgentState, ApiError> {
         property_name: None,
         // The code was typed at this very computer.
         confirmed: true,
+        leaving: false,
     })
 }
 
@@ -290,6 +299,7 @@ pub fn poll_pairing(base: &str, offer: &PairingOffer) -> Result<PairingState, Ap
                 token,
                 property_name: a.property_name,
                 confirmed: false,
+                leaving: false,
             }))
         }
         ("pending", ..) => Ok(PairingState::Pending),
@@ -381,12 +391,12 @@ impl Api {
         Ok(check(res)?.json()?)
     }
 
-    /// Opens the SSE stream with no overall timeout: it is meant to stay open.
+    /// Opens the SSE stream. The limit is on each read, not on the whole: the server pings every 15 seconds.
     pub fn open_stream(
         &self,
         ticket: &StreamTicket,
     ) -> Result<reqwest::blocking::Response, ApiError> {
-        let res = client(None)
+        let res = client(Some(STREAM_SILENCE))
             .get(&ticket.url)
             .bearer_auth(&ticket.ticket)
             .header("Accept", "text/event-stream")
@@ -491,6 +501,44 @@ mod tests {
             upload("429 Too Many Requests\r\nRetry-After: 7")?,
             Err(ApiError::Busy(d)) if d.as_secs() == 7
         ));
+        Ok(())
+    }
+
+    /// The stream lives on as long as the server says something, and ends when it falls silent.
+    #[test]
+    fn the_read_limit_restarts_with_every_ping() -> anyhow::Result<()> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut s, _) = listener.accept()?;
+            let _ = s.read(&mut [0u8; 4096])?;
+            write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+            for _ in 0..6 {
+                s.write_all(b": ping\n")?;
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let _ = wait.recv();
+            Ok(())
+        });
+        let res = client(Some(Duration::from_secs(1))).get(url).send()?;
+        let lines: Vec<_> = std::io::BufRead::lines(std::io::BufReader::new(res))
+            .take(7)
+            .collect();
+        drop(done);
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("server died"))??;
+        assert!(lines[..6].iter().all(|l| l.is_ok()));
+        assert!(lines[6].is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_reads_as_the_servers_own_words() -> anyhow::Result<()> {
+        let refused =
+            upload("422 No\r\nContent-Length: 30\r\n\r\n{\"error\":\"\\u041d\\u0435\\u0442\"}")?;
+        assert!(matches!(refused, Err(ApiError::Rejected { body, .. }) if body == "Нет"));
         Ok(())
     }
 
